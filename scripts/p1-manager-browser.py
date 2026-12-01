@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import subprocess
 import sys
 from urllib.parse import urlsplit
 
@@ -106,6 +108,27 @@ class ManagerPage:
             field.fill(request["source"])
             card.locator('[data-action="sync-authorize"]').click()
             expect(card).to_contain_text("已授权业务来源 ID")
+            return self.status()
+        if action == "partial-snapshot-fixture":
+            # Only this newly created manager's disposable trip copy, after the complete scenario.
+            database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+            with sqlite3.connect(database) as db:
+                row = db.execute("SELECT itinerary FROM plans WHERE version_id=?", (request["revision"],)).fetchone()
+                desktop_id = json.loads(row[0])["expenses"][0]["id"]
+            result = subprocess.check_output([sys.executable, "-X", "utf8", "backend/scripts/exchange_trip_handoff.py",
+                    "edit-expense", "--database", str(database), "--version-id", request["revision"],
+                    "--expense-id", desktop_id, "--amount", "86.36"])
+            revision = json.loads(result)["version_id"]
+            with sqlite3.connect(database) as db:
+                plan = json.loads(db.execute("SELECT itinerary FROM plans WHERE version_id=?", (revision,)).fetchone()[0])
+                plan["expenses"].append(dict(id="fixture-foreign", title="外币消费", currency="USD", amount_cents=100, category="other"))
+                plan.setdefault("adjustments", []).append(dict(id="fixture-refund", expense_id="fixture-foreign",
+                    kind="refund", status="received", currency="USD", amount_cents=30))
+                db.execute("UPDATE plans SET itinerary=? WHERE version_id=?", (json.dumps(plan), revision))
+            return {"revision": revision}
+        if action == "grant-snapshot":
+            card.locator('[data-action="sync-snapshot-grant"]').click()
+            expect(card).to_contain_text("快照可读")
             return self.status()
         if action == "revoke":
             card.locator('[data-action="sync-revoke"]').click()

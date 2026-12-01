@@ -7,11 +7,12 @@ export interface ForegroundSyncResult {
 // Each wake can start one pass. A pass re-reads the durable queue, so duplicate
 // lifecycle events need no queue of their own. Polling also discovers desktop edits.
 export function createForegroundSync(options: {
+  pollMs?: number;
   available: () => boolean;
   exchange: () => Promise<ForegroundSyncResult>;
   present: (result: ForegroundSyncResult) => Promise<void>;
 }) {
-  const pollMs = 5000;
+  const pollMs = options.pollMs ?? 5000;
   let delay = pollMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;

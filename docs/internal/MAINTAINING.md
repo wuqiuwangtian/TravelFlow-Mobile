@@ -723,3 +723,17 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 ### 同一手机与同一桌面重配
 
 在上节命令末尾追加 `--repair`，复用同一份通用 APK 和 Windows 隔离管理页。该模式在隔离服务成功领取凭据后断开一次 HTTP 回包，并在手机隔离库注入一次绑定保存失败，用于验证冷启动恢复。复跑需保持同一安装的数据和 Keystore，脚本结束时统一清理。
+
+### 授权读取已有消费
+
+用上一节的 Windows 管理页和 API 35 命令，分别追加 `--snapshot`、`--snapshot-upgrade`。两次使用同一份无旅行种子的当前 APK。升级场景还从移动提交 `3948ac34bc649d3d8236c55127f168fd4fdab2a9` 生成旧 APK，须保留同一调试签名以便覆盖安装。两个模式均显式归档桌面 `bd3749e2f4a4ddcca867d6631a086afd74f40d73`，只使用隔离旅行与桌面前台服务。
+
+候选包位于 `vendor/contracts/expense-snapshot-candidate`。在移动仓运行 `pnpm check:contracts` 即可离线核对文件集合和 SHA-256。需要复核导入来源时，可在两个仓库之外的临时目录展开固定 Git 对象，再逐文件比较：
+
+```sh
+snapshot_tmp=$(mktemp -d)
+git -C ../TravelFlow-AI archive bd3749e2f4a4ddcca867d6631a086afd74f40d73 contracts/expense-snapshot-candidate | tar -x -C "$snapshot_tmp"
+diff -r "$snapshot_tmp/contracts/expense-snapshot-candidate" vendor/contracts/expense-snapshot-candidate
+```
+
+金额展示的宿主检查为 `node scripts/check-expense-snapshot-display.mjs`。要在隔离 API 35 上单独核对原生摘要、错配回滚与待发原文，使用同一次构建的生成工程执行 `python3 scripts/check-p1-snapshot-native.py --serial emulator-5580 --project "$project"`。

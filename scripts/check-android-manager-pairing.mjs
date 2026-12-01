@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, symlinkSync } from "node:fs";
 import { isIPv4 } from "node:net";
 import path from "node:path";
+import { tmpdir } from "node:os";
+import { checkExpenseSnapshot } from "./check-expense-snapshot-android.mjs";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -14,14 +16,16 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" } } });
 const { serial, bind } = values;
 assert.equal(serial, "emulator-5580");
 assertIsolatedAvd(serial);
 const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
-const ref = "87c719271251beee6fd2c462a06062ca9267d4ce";
+const snapshot = values.snapshot || values["snapshot-upgrade"];
+assert.ok(!(snapshot && values.repair));
+const ref = snapshot ? "bd3749e2f4a4ddcca867d6631a086afd74f40d73" : "87c719271251beee6fd2c462a06062ca9267d4ce";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
 const native = file => capture("wslpath", ["-w", file]);
@@ -32,7 +36,7 @@ const work = mkdtempSync(path.join(capture("wslpath", ["-u", winHost[1]]), "trav
 const desktop = path.join(work, "desktop-src");
 const managerState = path.join(work, "manager-state");
 const airplaneBefore = getAirplaneMode(serial);
-let built, session, installed, manager, replies, exited, driverFailed;
+let built, oldBuild, session, installed, manager, replies, exited, driverFailed;
 async function command(action, fields = {}) {
   manager.stdin.write(JSON.stringify({ action, ...fields }) + "\n");
   const response = await replies.next();
@@ -93,7 +97,7 @@ async function rejectedDifferentTrip(display) {
   return status;
 }
 
-try {
+async function run() {
   mkdirSync(desktop);
   const archive = path.join(work, "desktop.tar");
   capture("git", ["-C", values["desktop-repo"], "archive", "-o", archive, ref, "desktop", "backend", "frontend"]);
@@ -108,7 +112,18 @@ try {
   ].join("\n"), apk]));
   assert.equal(seed, null, "Runtime APK must not contain a preconfigured travel scope");
   const apkSha = hash(readFileSync(apk));
-  adb(serial, ["install", "-t", apk]);
+  if (values["snapshot-upgrade"]) {
+    const oldSource = mkdtempSync(path.join(tmpdir(), "travel-snapshot-old-"));
+    try {
+      capture("git", ["archive", "-o", archive, "3948ac34bc649d3d8236c55127f168fd4fdab2a9"]);
+      capture("tar", ["-xf", archive, "-C", oldSource]);
+      symlinkSync(path.resolve("node_modules"), path.join(oldSource, "node_modules"));
+      oldBuild = buildApk(undefined, oldSource);
+    } finally {
+      rmSync(oldSource, { recursive: true, force: true });
+    }
+  }
+  adb(serial, ["install", "-t", oldBuild?.apk ?? apk]);
   installed = true;
   await airplane(false);
   session = await launchAndAttach(serial, cdpPort);
@@ -117,10 +132,10 @@ try {
 
   const environment = { ...process.env };
   const dropMarker = path.join(work, "drop-claim-once");
-  if (values.repair) {
+  if (values.repair || snapshot) {
     const hooks = path.join(work, "observer");
     mkdirSync(hooks);
-    copyFileSync("scripts/p1-drop-claim-fixture.py", path.join(hooks, "sitecustomize.py"));
+    copyFileSync(snapshot ? "scripts/p1-snapshot-network-fixture.py" : "scripts/p1-drop-claim-fixture.py", path.join(hooks, "sitecustomize.py"));
     environment.WSLENV = [environment.WSLENV, "PYTHONPATH/w", "TRAVELFLOW_TEST_CLAIM_DROP/w"].filter(Boolean).join(":");
     environment.PYTHONPATH = native(hooks);
     environment.TRAVELFLOW_TEST_CLAIM_DROP = native(dropMarker);
@@ -160,6 +175,16 @@ try {
   assert.notEqual(source, pending.deviceId);
   assert.equal(opened.expenseCount, 0);
 
+  if (snapshot) {
+    await checkExpenseSnapshot({ cdp, command, cold, airplane, save, sql, ledger, waitText, source,
+      initial, work, ref, apkSha, upgrade: oldBuild ? async () => {
+        cdp().close();
+        adb(serial, ["shell", "am", "force-stop", PACKAGE]);
+        adb(serial, ["install", "-r", "-t", apk]);
+        session = await launchAndAttach(serial, cdpPort);
+      } : null });
+    return;
+  }
   await airplane(true);
   await save("机场地铁票", "17.23");
   await save("市内公交票", "6.50");
@@ -247,6 +272,10 @@ try {
       localAfterRevoke: protectedLedger.totalCents, pendingAfterRevoke: protectedLedger.outboxCount,
       mismatchConfirmed, mismatchPending, receiptsBeforeRevoke: reconnected.receiptCount, postRestartConfirmed: postRestart.head, desktopHead: revoked.head }));
   }
+}
+
+try {
+  await run();
 } finally {
   if (manager && manager.exitCode === null && manager.signalCode === null) {
     try { if (!driverFailed) await command("close"); } finally {
@@ -260,6 +289,7 @@ try {
     setAirplaneMode(serial, airplaneBefore === "1");
     adb(serial, ["uninstall", PACKAGE]);
   }
+  if (oldBuild) rmSync(oldBuild.tempRoot, { recursive: true, force: true });
   if (built) rmSync(built.tempRoot, { recursive: true, force: true });
   rmSync(work, { recursive: true, force: true });
 }

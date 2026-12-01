@@ -75,7 +75,7 @@ final class OfflineTripLedgerStore {
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, true)) {
             db.beginTransaction();
             try {
-                if (db.getVersion() > 4) throw new IllegalStateException("Offline ledger requires a newer app");
+                if (db.getVersion() > 5) throw new IllegalStateException("Offline ledger requires a newer app");
                 db.execSQL("CREATE TABLE IF NOT EXISTS branch_head("
                         + "id INTEGER PRIMARY KEY CHECK(id=1), "
                         + "dataset_id TEXT NOT NULL, "
@@ -166,6 +166,12 @@ final class OfflineTripLedgerStore {
                     db.execSQL("CREATE TABLE manager_binding(id INTEGER PRIMARY KEY CHECK(id=1), trip_json TEXT NOT NULL, "
                             + "source_device_id TEXT NOT NULL, credential BLOB NOT NULL)");
                     db.setVersion(4);
+                }
+                if (db.getVersion() == 4) {
+                    db.execSQL("CREATE TABLE expense_snapshot(id INTEGER PRIMARY KEY CHECK(id=1), revision_id TEXT NOT NULL, "
+                            + "revision_seq INTEGER NOT NULL, snapshot_sha256 TEXT NOT NULL, body BLOB NOT NULL)");
+                    db.execSQL("CREATE TABLE snapshot_items(entity_id TEXT PRIMARY KEY NOT NULL, self_operation_id TEXT UNIQUE)");
+                    db.setVersion(5);
                 }
                 if (trip != null) {
                     db.execSQL("INSERT OR REPLACE INTO manager_binding(id,trip_json,source_device_id,credential) VALUES(1,?,?,?)",
@@ -340,10 +346,16 @@ final class OfflineTripLedgerStore {
     private static final class StrictJsonParser {
         private static final int MAX_DEPTH = 16;
         private final String src;
+        private final boolean snapshotNumbers;
         private int pos = 0;
 
         StrictJsonParser(String src) {
+            this(src, false);
+        }
+
+        StrictJsonParser(String src, boolean snapshotNumbers) {
             this.src = src;
+            this.snapshotNumbers = snapshotNumbers;
         }
 
         Object parseDocument() throws StrictJsonError {
@@ -558,7 +570,18 @@ final class OfflineTripLedgerStore {
                 }
             }
             if (pos - start > 64) throw new StrictJsonError("resource_number");
-            // The contract accepts different spellings of the same exact integer.
+            // Unlike control intents, the pinned snapshot requires JSON integer tokens
+            // in the exact range the receiving WebView can represent.
+            if (snapshotNumbers) {
+                try {
+                    long value = Long.parseLong(src.substring(start, pos));
+                    if (value >= -9007199254740991L && value <= 9007199254740991L) return value;
+                } catch (NumberFormatException invalid) {
+                    throw new StrictJsonError("integer_range");
+                }
+                throw new StrictJsonError("integer_range");
+            }
+            // The control contract accepts different spellings of the same exact integer.
             // Check the scale and range before materializing any power of ten.
             try {
                 BigDecimal exact = new BigDecimal(src.substring(start, pos)).stripTrailingZeros();
@@ -573,7 +596,13 @@ final class OfflineTripLedgerStore {
         }
     }
 
-    private static void appendCanonicalValue(StringBuilder sb, Object value) {
+    static Map<String, Object> parseSnapshotEnvelope(String raw) throws Exception {
+        Map<String, Object> object = asObject(new StrictJsonParser(raw, true).parseDocument());
+        if (object == null) throw new IllegalArgumentException("invalid_json");
+        return object;
+    }
+
+    static void appendCanonicalValue(StringBuilder sb, Object value) {
         if (value == null) {
             sb.append("null");
         } else if (value instanceof Boolean) {
@@ -836,8 +865,12 @@ final class OfflineTripLedgerStore {
                     if (!expectedRevisionId.equals(currentHead)) {
                         rejectError = "baseline_conflict";
                     } else if (BridgeLedgerStore.queryLong(
-                            db, "SELECT count(*) FROM expenses WHERE entity_id=?", new String[]{entityId}) > 0) {
+                            db, "SELECT EXISTS(SELECT 1 FROM expenses WHERE entity_id=?) "
+                                    + "OR EXISTS(SELECT 1 FROM snapshot_items WHERE entity_id=?)", new String[]{entityId, entityId}) > 0) {
                         rejectError = "entity_exists";
+                    } else if (BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM snapshot_items WHERE self_operation_id=?",
+                            new String[]{operationId}) > 0) {
+                        rejectError = "intent_conflict";
                     } else if (BridgeLedgerStore.queryLong(
                             db, "SELECT count(*) FROM expenses", null) >= MAX_BRANCH_EXPENSES) {
                         rejectError = "expense_count";
@@ -1129,10 +1162,111 @@ final class OfflineTripLedgerStore {
         return patchResult(receipt, false, false);
     }
 
+    // The snapshot index stores a business operation only for the verified manager-bound source.
+    // Imported rows have no FK into local history and never become editable expenses or outbox commands.
+    private static final String MATCH_LOCAL_RECEIPT =
+            " FROM snapshot_items s JOIN expenses e ON e.entity_id=s.entity_id AND e.operation_id=s.self_operation_id"
+            + " JOIN outbox o ON o.entity_id=e.entity_id AND o.operation_id=e.operation_id"
+            + " JOIN manager_binding b ON b.source_device_id=o.source_device_id"
+            + " JOIN branch_head h ON h.dataset_id=o.dataset_id"
+            + " JOIN receipts r ON r.dataset_id=o.dataset_id AND r.source_device_id=o.source_device_id"
+            + " AND r.operation_id=o.operation_id AND r.intent_json=o.canonical_intent_json"
+            + " AND r.result_revision_id=o.result_revision_id";
+
+    static boolean importSnapshot(File dir, String response) throws Exception {
+        JSONObject snapshot = ExpenseSnapshot.parse(response);
+        String revision = snapshot.getString("revision_id");
+        String digest = snapshot.getString("snapshot_sha256");
+        long seq = snapshot.getLong("revision_seq");
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.beginTransaction();
+            try {
+                String source;
+                try (Cursor scope = db.rawQuery("SELECT source_device_id FROM manager_binding JOIN branch_head "
+                        + "ON manager_binding.id=branch_head.id WHERE dataset_id=? AND travel_id=? AND branch_id=?",
+                        new String[]{snapshot.getString("dataset_id"), snapshot.getString("travel_id"),
+                                snapshot.getString("branch_id")})) {
+                    if (!scope.moveToFirst()) throw new IllegalArgumentException("snapshot_scope_mismatch");
+                    source = scope.getString(0);
+                }
+                try (Cursor old = db.rawQuery("SELECT revision_seq,revision_id,snapshot_sha256 FROM expense_snapshot WHERE id=1", null)) {
+                    if (old.moveToFirst()) {
+                        if (digest.equals(old.getString(2))) return false;
+                        if (seq < old.getLong(0) || (seq == old.getLong(0) && !revision.equals(old.getString(1))))
+                            throw new IllegalArgumentException("snapshot_revision_conflict");
+                    }
+                }
+
+                db.execSQL("DELETE FROM snapshot_items");
+                JSONArray rows = snapshot.getJSONArray("expenses");
+                try (android.database.sqlite.SQLiteStatement insert = db.compileStatement(
+                        "INSERT INTO snapshot_items(entity_id,self_operation_id) VALUES(?,?)")) {
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject row = rows.getJSONObject(i);
+                        JSONObject origin = row.getJSONObject("origin");
+                        insert.bindString(1, row.getString("id"));
+                        if ("mobile_self".equals(origin.getString("source_kind"))) {
+                            JSONObject op = origin.getJSONObject("origin_operation");
+                            if (!source.equals(op.getString("source_device_id"))
+                                    || !snapshot.getString("dataset_id").equals(op.getString("dataset_id")))
+                                throw new IllegalArgumentException("snapshot_scope_mismatch");
+                            insert.bindString(2, op.getString("operation_id"));
+                        } else insert.bindNull(2);
+                        insert.executeInsert();
+                    }
+                }
+                // Fail closed on ID collisions and reuse of a known operation for another expense.
+                // A pending local create already has its own durable local receipt. Matching it only
+                // suppresses the duplicate display row; snapshot adoption cannot confirm delivery.
+                long collisions = BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM snapshot_items s "
+                        + "WHERE (EXISTS(SELECT 1 FROM expenses e WHERE e.entity_id=s.entity_id) "
+                        + "OR EXISTS(SELECT 1 FROM outbox o WHERE o.operation_id=s.self_operation_id AND o.source_device_id=?)) "
+                        + "AND s.entity_id NOT IN (SELECT s.entity_id" + MATCH_LOCAL_RECEIPT + ")", new String[]{source});
+                if (collisions != 0) throw new IllegalArgumentException("snapshot_identity_conflict");
+
+                db.execSQL("INSERT OR REPLACE INTO expense_snapshot(id,revision_id,revision_seq,snapshot_sha256,body) VALUES(1,?,?,?,?)",
+                        new Object[]{revision, seq, digest, snapshot.toString().getBytes(StandardCharsets.UTF_8)});
+                // Before the first local write, the observed desktop revision can seed the first wire command.
+                // Never rebase local history, an uncertain send, or a frozen envelope.
+                if (validCreateIdentifier(revision) != null) {
+                    db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE parent_revision_id IS NULL "
+                            + "AND NOT EXISTS(SELECT 1 FROM outbox) AND NOT EXISTS(SELECT 1 FROM expenses) "
+                            + "AND NOT EXISTS(SELECT 1 FROM received_patches) AND (SELECT count(*) FROM revisions)=1",
+                            new Object[]{revision});
+                }
+                db.setTransactionSuccessful();
+                return true;
+            } finally { db.endTransaction(); }
+        }
+    }
+
+    private static void readSnapshot(SQLiteDatabase db, JSObject data) throws Exception {
+        JSArray matches = new JSArray();
+        data.put("snapshotLocalMatches", matches);
+        data.put("desktopSnapshot", JSONObject.NULL);
+        long length = BridgeLedgerStore.queryLong(db, "SELECT COALESCE(MAX(length(body)),0) FROM expense_snapshot", null);
+        if (length == 0) return;
+        // A snapshot can exceed a single Android CursorWindow. Read bounded BLOB slices in this transaction.
+        java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream(Math.toIntExact(length));
+        for (long pos = 1; pos <= length; pos += 262144) {
+            try (Cursor part = db.rawQuery("SELECT substr(body,?,262144) FROM expense_snapshot WHERE id=1",
+                    new String[]{Long.toString(pos)})) {
+                if (!part.moveToFirst()) throw new IllegalStateException("Missing snapshot");
+                raw.write(part.getBlob(0));
+            }
+        }
+        data.put("desktopSnapshot", new JSONObject(raw.toString("UTF-8")));
+        try (Cursor rows = db.rawQuery("SELECT s.self_operation_id" + MATCH_LOCAL_RECEIPT + " ORDER BY e.seq", null)) {
+            while (rows.moveToNext()) matches.put(rows.getString(0));
+        }
+    }
+
     private static JSObject emptyLedger() {
         JSObject data = new JSObject();
         data.put("callerPid", Process.myPid());
         data.put("initialized", false);
+        data.put("desktopSnapshot", JSONObject.NULL);
+        data.put("snapshotLocalMatches", new JSArray());
         data.put("expenseCount", 0);
         data.put("totalCents", 0L);
         data.put("expenses", new JSArray());
@@ -1149,85 +1283,94 @@ final class OfflineTripLedgerStore {
         JSObject data = new JSObject();
         data.put("callerPid", Process.myPid());
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
-            data.put("initialized", true);
-            try (Cursor head = db.rawQuery(
-                    "SELECT dataset_id, travel_id, branch_id, head_revision_id, baseline_source, synced_desktop_revision_id "
-                            + "FROM branch_head WHERE id=1", null)) {
-                if (head.moveToFirst()) {
-                    data.put("datasetId", head.getString(0));
-                    data.put("travelId", head.getString(1));
-                    data.put("branchId", head.getString(2));
-                    data.put("headRevisionId", head.getString(3));
-                    data.put("baselineSource", head.getString(4));
-                    data.put("syncedDesktopRevisionId", head.isNull(5) ? JSONObject.NULL : head.getString(5));
-                }
-            }
-            data.put("expenseCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM expenses", null));
-            data.put("totalCents", BridgeLedgerStore.queryLong(db, "SELECT COALESCE(SUM(amount_cents), 0) FROM expenses", null));
-            data.put("revisionCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM revisions", null));
-            data.put("receiptCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM receipts", null));
-            data.put("outboxCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM outbox WHERE delivery_state='pending_send'", null));
-
-            JSArray expenses = new JSArray();
-            try (Cursor rows = db.rawQuery(
-                    "SELECT e.entity_id, e.title, e.amount_cents, e.currency, e.paid_on, e.category, "
-                            + "e.day, e.activity_id, e.notes, e.receipt_ids_json, e.budget_item_id, "
-                            + "e.settles_budget, e.operation_id, o.delivery_state, o.expected_revision_id, "
-                            + "o.result_revision_id, o.intent_sha256, o.desktop_revision_id "
-                            + "FROM expenses e LEFT JOIN outbox o ON o.operation_id = e.operation_id "
-                            + "ORDER BY e.seq", null)) {
-                while (rows.moveToNext()) {
-                    JSObject item = new JSObject();
-                    item.put("id", rows.getString(0));
-                    item.put("title", rows.getString(1));
-                    item.put("amount_cents", rows.getLong(2));
-                    item.put("currency", rows.getString(3));
-                    item.put("paid_on", rows.isNull(4) ? JSONObject.NULL : rows.getString(4));
-                    item.put("category", rows.getString(5));
-                    item.put("day", rows.isNull(6) ? JSONObject.NULL : rows.getInt(6));
-                    item.put("activity_id", rows.isNull(7) ? JSONObject.NULL : rows.getString(7));
-                    item.put("notes", rows.getString(8));
-                    item.put("receipt_ids", new JSONArray(rows.getString(9)));
-                    item.put("budget_item_id", rows.isNull(10) ? JSONObject.NULL : rows.getString(10));
-                    item.put("settles_budget", rows.getInt(11) != 0);
-                    item.put("operation_id", rows.getString(12));
-                    item.put("delivery_state", rows.isNull(13) ? DELIVERY_STATE_PENDING_SEND : rows.getString(13));
-                    item.put("expected_revision_id", rows.isNull(14) ? JSONObject.NULL : rows.getString(14));
-                    item.put("result_revision_id", rows.isNull(15) ? JSONObject.NULL : rows.getString(15));
-                    item.put("intent_sha256", rows.isNull(16) ? JSONObject.NULL : rows.getString(16));
-                    item.put("desktop_revision_id", rows.isNull(17) ? JSONObject.NULL : rows.getString(17));
-                    expenses.put(item);
-                }
-            }
-            data.put("expenses", expenses);
-
-            JSArray revisions = new JSArray();
-            try (Cursor rows = db.rawQuery(
-                    "SELECT revision_id, parent_revision_id, snapshot_json FROM revisions ORDER BY seq", null)) {
-                while (rows.moveToNext()) {
-                    String rawSnapshot = rows.getString(2);
-                    JSONObject parsed = new JSONObject(rawSnapshot);
-                    JSONArray snapshotExpenses = parsed.getJSONArray("expenses");
-                    long revTotal = 0L;
-                    for (int i = 0; i < snapshotExpenses.length(); i++) {
-                        revTotal += snapshotExpenses.getJSONObject(i).getLong("amount_cents");
-                    }
-                    JSObject rev = new JSObject();
-                    rev.put("revision_id", rows.getString(0));
-                    rev.put("parent_revision_id", rows.isNull(1) ? JSONObject.NULL : rows.getString(1));
-                    rev.put("expense_count", snapshotExpenses.length());
-                    rev.put("total_cents", revTotal);
-                    rev.put("snapshot_sha256", BridgeCreateLedgerStore.sha256Hex(rawSnapshot));
-                    revisions.put(rev);
-                }
-            }
-            data.put("revisions", revisions);
-
-            data.put("outbox", readOutboxArray(db, false));
-            data.put("journal", DatabaseUtils.stringForQuery(db, "PRAGMA journal_mode", null));
-            data.put("sqlite", DatabaseUtils.stringForQuery(db, "SELECT sqlite_version()", null));
+            db.beginTransactionNonExclusive();
+            try {
+                readLocalLedger(db, data);
+                readSnapshot(db, data);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
         }
         return data;
+    }
+
+    private static void readLocalLedger(SQLiteDatabase db, JSObject data) throws Exception {
+        data.put("initialized", true);
+        try (Cursor head = db.rawQuery(
+                "SELECT dataset_id, travel_id, branch_id, head_revision_id, baseline_source, synced_desktop_revision_id "
+                        + "FROM branch_head WHERE id=1", null)) {
+            if (head.moveToFirst()) {
+                data.put("datasetId", head.getString(0));
+                data.put("travelId", head.getString(1));
+                data.put("branchId", head.getString(2));
+                data.put("headRevisionId", head.getString(3));
+                data.put("baselineSource", head.getString(4));
+                data.put("syncedDesktopRevisionId", head.isNull(5) ? JSONObject.NULL : head.getString(5));
+            }
+        }
+        data.put("expenseCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM expenses", null));
+        data.put("totalCents", BridgeLedgerStore.queryLong(db, "SELECT COALESCE(SUM(amount_cents), 0) FROM expenses", null));
+        data.put("revisionCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM revisions", null));
+        data.put("receiptCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM receipts", null));
+        data.put("outboxCount", BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM outbox WHERE delivery_state='pending_send'", null));
+
+        JSArray expenses = new JSArray();
+        try (Cursor rows = db.rawQuery(
+                "SELECT e.entity_id, e.title, e.amount_cents, e.currency, e.paid_on, e.category, "
+                        + "e.day, e.activity_id, e.notes, e.receipt_ids_json, e.budget_item_id, "
+                        + "e.settles_budget, e.operation_id, o.delivery_state, o.expected_revision_id, "
+                        + "o.result_revision_id, o.intent_sha256, o.desktop_revision_id "
+                        + "FROM expenses e LEFT JOIN outbox o ON o.operation_id = e.operation_id "
+                        + "ORDER BY e.seq", null)) {
+            while (rows.moveToNext()) {
+                JSObject item = new JSObject();
+                item.put("id", rows.getString(0));
+                item.put("title", rows.getString(1));
+                item.put("amount_cents", rows.getLong(2));
+                item.put("currency", rows.getString(3));
+                item.put("paid_on", rows.isNull(4) ? JSONObject.NULL : rows.getString(4));
+                item.put("category", rows.getString(5));
+                item.put("day", rows.isNull(6) ? JSONObject.NULL : rows.getInt(6));
+                item.put("activity_id", rows.isNull(7) ? JSONObject.NULL : rows.getString(7));
+                item.put("notes", rows.getString(8));
+                item.put("receipt_ids", new JSONArray(rows.getString(9)));
+                item.put("budget_item_id", rows.isNull(10) ? JSONObject.NULL : rows.getString(10));
+                item.put("settles_budget", rows.getInt(11) != 0);
+                item.put("operation_id", rows.getString(12));
+                item.put("delivery_state", rows.isNull(13) ? DELIVERY_STATE_PENDING_SEND : rows.getString(13));
+                item.put("expected_revision_id", rows.isNull(14) ? JSONObject.NULL : rows.getString(14));
+                item.put("result_revision_id", rows.isNull(15) ? JSONObject.NULL : rows.getString(15));
+                item.put("intent_sha256", rows.isNull(16) ? JSONObject.NULL : rows.getString(16));
+                item.put("desktop_revision_id", rows.isNull(17) ? JSONObject.NULL : rows.getString(17));
+                expenses.put(item);
+            }
+        }
+        data.put("expenses", expenses);
+
+        JSArray revisions = new JSArray();
+        try (Cursor rows = db.rawQuery(
+                "SELECT revision_id, parent_revision_id, snapshot_json FROM revisions ORDER BY seq", null)) {
+            while (rows.moveToNext()) {
+                String rawSnapshot = rows.getString(2);
+                JSONObject parsed = new JSONObject(rawSnapshot);
+                JSONArray snapshotExpenses = parsed.getJSONArray("expenses");
+                long revTotal = 0L;
+                for (int i = 0; i < snapshotExpenses.length(); i++) {
+                    revTotal += snapshotExpenses.getJSONObject(i).getLong("amount_cents");
+                }
+                JSObject rev = new JSObject();
+                rev.put("revision_id", rows.getString(0));
+                rev.put("parent_revision_id", rows.isNull(1) ? JSONObject.NULL : rows.getString(1));
+                rev.put("expense_count", snapshotExpenses.length());
+                rev.put("total_cents", revTotal);
+                rev.put("snapshot_sha256", BridgeCreateLedgerStore.sha256Hex(rawSnapshot));
+                revisions.put(rev);
+            }
+        }
+        data.put("revisions", revisions);
+
+        data.put("outbox", readOutboxArray(db, false));
+        data.put("journal", DatabaseUtils.stringForQuery(db, "PRAGMA journal_mode", null));
+        data.put("sqlite", DatabaseUtils.stringForQuery(db, "SELECT sqlite_version()", null));
     }
 
     static JSObject exportOutboxCommands(File dir) throws Exception {

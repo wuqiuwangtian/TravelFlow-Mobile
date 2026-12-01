@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from "./capacitor-core.js";
 import { createForegroundSync, type ForegroundSyncResult } from "./foreground-sync.js";
+import { rowAmount, snapshotAmounts, snapshotOrigin, type DesktopSnapshot, type SnapshotExpense } from "./expense-snapshot.js";
 import { summarizeLedger } from "./ledger-core.js";
 import {
   MAX_AMOUNT_CENTS,
@@ -375,6 +376,8 @@ interface ManagerTrip {
 }
 
 interface OfflineTripLedgerState {
+  desktopSnapshot?: DesktopSnapshot | null;
+  snapshotLocalMatches?: string[];
   syncedDesktopRevisionId?: string | null;
   initialized: boolean;
   callerPid: number;
@@ -1753,6 +1756,51 @@ function syncMessage(result: ForegroundSyncResult): string {
   return "";
 }
 
+const snapshotStatus = byId<HTMLParagraphElement>("trip-snapshot-status");
+const snapshotRefresh = byId<HTMLButtonElement>("trip-snapshot-refresh");
+let snapshotDirty = false;
+const canReadSnapshot = () => syncReady && managerPairing && !!currentTripState?.initialized && !manualSyncFixture
+  && !pagePaused && !document.hidden && navigator.onLine;
+
+const snapshotSync = createForegroundSync({
+  pollMs: 15000,
+  available: canReadSnapshot,
+  exchange: () => pairing.refreshExpenseSnapshot(),
+  present: async (result) => {
+    const reason = result.reason;
+    if (result.state === "synced") {
+      snapshotDirty ||= !!result.changed;
+      if (snapshotDirty || !currentTripState?.desktopSnapshot) {
+        renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
+        snapshotDirty = false;
+      }
+      snapshotStatus.dataset.state = "saved";
+      snapshotStatus.textContent = "已保存桌面消费，可离线查看";
+    } else if (reason === "HTTP_403_unauthorized") {
+      snapshotStatus.dataset.state = "unauthorized";
+      snapshotStatus.textContent = "请在桌面管理页开启消费快照读取授权。记账和单笔同步仍可使用。";
+    } else if (reason === "HTTP_403_exchange_not_authorized") {
+      snapshotStatus.dataset.state = "unauthorized";
+      snapshotStatus.textContent = "请先在桌面管理页授权本次旅行，再开启消费快照读取授权。";
+    } else if (reason) {
+      snapshotStatus.dataset.state = reason === "HTTP_403_device_revoked" ? "revoked" : "error";
+      snapshotStatus.textContent = reason === "HTTP_403_device_revoked" ? "桌面已撤销此设备，已保存的账目仍可查看"
+        : reason === "HTTP_404_not_found" ? "当前桌面版本尚不支持消费快照"
+        : `未能更新桌面消费快照，已保存的数据仍可查看（${reason}）`;
+    }
+    snapshotRefresh.disabled = result.state === "blocked";
+  },
+});
+
+snapshotRefresh.onclick = () => {
+  if (!navigator.onLine) {
+    snapshotStatus.dataset.state = "offline";
+    snapshotStatus.textContent = currentTripState?.desktopSnapshot ? "手机处于离线状态，正在显示已保存的桌面消费" : "手机处于离线状态，请联网后读取桌面消费";
+    return;
+  }
+  void snapshotSync.wake();
+};
+
 const foregroundSync = createForegroundSync({
   available: () => syncReady && !!currentTripState?.initialized && !manualSyncFixture && !pagePaused && !document.hidden && navigator.onLine,
   exchange: () => pairing.syncForeground(),
@@ -1766,33 +1814,45 @@ const foregroundSync = createForegroundSync({
       if (ledgerRefreshNeeded) {
         renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
         ledgerRefreshNeeded = false;
+        void snapshotSync.wake();
       }
     }
   },
 });
 
+function wakeLedgerSync() {
+  void foregroundSync.wake();
+  void snapshotSync.wake();
+}
+
+function stopLedgerTimers() {
+  foregroundSync.cancelTimer();
+  snapshotSync.cancelTimer();
+}
+
 function pauseForegroundSync() {
   pagePaused = true;
-  foregroundSync.cancelTimer();
+  stopLedgerTimers();
 }
 function resumeForegroundSync() {
   pagePaused = false;
-  void foregroundSync.wake();
+  wakeLedgerSync();
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) foregroundSync.cancelTimer();
-  else void foregroundSync.wake();
+  if (document.hidden) stopLedgerTimers();
+  else wakeLedgerSync();
 });
 document.addEventListener("pause", pauseForegroundSync);
 document.addEventListener("resume", resumeForegroundSync);
 window.addEventListener("pagehide", pauseForegroundSync);
 window.addEventListener("pageshow", resumeForegroundSync);
-window.addEventListener("offline", foregroundSync.cancelTimer);
-window.addEventListener("online", () => void foregroundSync.wake());
+window.addEventListener("offline", stopLedgerTimers);
+window.addEventListener("online", wakeLedgerSync);
 
 function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
   currentTripState = state;
+  byId("trip-snapshot").classList.toggle("hidden", !managerPairing || !state.initialized);
   tripOpenEntryBtn.disabled = !state.initialized;
   if (!state.initialized) {
     tripMetaEl.textContent = "尚未连接旅行。请粘贴桌面管理页的配对资料，核对旅行后开始记账。";
@@ -1802,6 +1862,17 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
     tripExpenseListEl.replaceChildren();
     return;
   }
+  const snapshot = state.desktopSnapshot;
+  const matches = new Set(state.snapshotLocalMatches);
+  const locals = new Map(state.expenses.map(row => [row.operation_id, row]));
+  const rows: Array<{ item: SnapshotExpense | OfflineTripExpenseRow; local?: OfflineTripExpenseRow; remote?: SnapshotExpense }> = [];
+  for (const remote of snapshot?.expenses ?? []) {
+    const op = remote.origin.origin_operation?.operation_id;
+    const local = op && matches.has(op) ? locals.get(op) : undefined;
+    rows.push({ item: local && local.delivery_state !== "confirmed" ? local : remote, local, remote });
+    if (local) locals.delete(local.operation_id);
+  }
+  for (const local of locals.values()) rows.push({ item: local, local });
   const summary =
     state.expenses.length > 0
       ? summarizeLedger({
@@ -1817,11 +1888,25 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
 
   tripMetaEl.textContent =
     `${ledgerTitle ? ledgerTitle + " · 旅行" : "虚构旅行"} ${travelId} · 分支 ${branchId} · 头版本 ${headRevisionId} · 起始基线 ${state.revisions[0]?.revision_id ?? OFFLINE_INITIAL_REVISION_ID}（来源：${baselineSource}）`;
-  tripSummaryEl.textContent = `共 ${state.expenseCount} 笔 · 合计 ¥${formatCentsToYuan(totalCents)}`;
+  if (snapshot) {
+    const differingAmounts = rows.filter(({ local, remote }) =>
+      local && remote && local.amount_cents !== remote.amount_cents).length;
+    const amounts = snapshotAmounts(snapshot, locals.size, differingAmounts);
+    tripSummaryEl.textContent = amounts.summary;
+    byId("trip-snapshot-totals").textContent = `桌面版本 ${snapshot.revision_id} · ${amounts.totals}`;
+    byId("trip-snapshot-coverage").textContent = amounts.notice;
+    if (!snapshotStatus.dataset.state) {
+      snapshotStatus.dataset.state = "saved";
+      snapshotStatus.textContent = "正在显示本机已保存的桌面消费快照";
+    }
+  } else {
+    tripSummaryEl.textContent = `${managerPairing ? "本机" : ""}共 ${state.expenseCount} 笔 · 合计 ¥${formatCentsToYuan(totalCents)}`;
+    if (!snapshotStatus.dataset.state) snapshotStatus.textContent = "尚未保存桌面消费快照";
+  }
 
   if (state.outboxCount === 0) {
     tripSyncStatusEl.dataset.tone = state.expenseCount ? "success" : "pending";
-    if (state.expenseCount > 0) tripSyncStatusEl.textContent = `对端已确认 · 共 ${state.expenseCount} 笔`;
+    if (state.expenseCount > 0) tripSyncStatusEl.textContent = `对端已确认 · ${snapshot ? "本机新增 " : "共 "}${state.expenseCount} 笔`;
     else tripSyncStatusEl.textContent = "本机账本已就绪";
   } else {
     tripSyncStatusEl.dataset.tone = "warning";
@@ -1834,17 +1919,17 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
   }
 
   tripExpenseListEl.innerHTML = "";
-  if (state.expenses.length === 0) {
+  if (rows.length === 0) {
     tripExpenseEmptyEl.classList.remove("hidden");
     return;
   }
   tripExpenseEmptyEl.classList.add("hidden");
-  for (const item of state.expenses) {
+  for (const { item, local, remote } of rows) {
     const li = document.createElement("li");
     li.className = "trip-item";
     li.dataset.entityId = item.id;
-    li.dataset.operationId = item.operation_id;
-    li.dataset.deliveryState = item.delivery_state;
+    li.dataset.operationId = local?.operation_id ?? "";
+    li.dataset.deliveryState = local?.delivery_state ?? "snapshot";
 
     const topRow = document.createElement("div");
     topRow.className = "trip-row";
@@ -1855,7 +1940,7 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
 
     const amountSpan = document.createElement("span");
     amountSpan.className = "trip-item-title";
-    amountSpan.textContent = `¥${formatCentsToYuan(item.amount_cents)}`;
+    amountSpan.textContent = rowAmount(local?.amount_cents ?? item.amount_cents, remote?.amount_cents);
 
     topRow.append(titleSpan, amountSpan);
 
@@ -1870,25 +1955,32 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
 
     const badge = document.createElement("span");
     badge.className = "tf-badge";
-    badge.dataset.tone = item.delivery_state === "confirmed" ? "slate" : "amber";
-    badge.textContent = item.delivery_state === "confirmed" ? "对端已确认" : "已保存在本机 · 待同步";
+    const pending = local && local.delivery_state !== "confirmed";
+    badge.dataset.tone = pending ? "amber" : "slate";
+    badge.textContent = pending ? "已保存在本机 · 待同步" : local ? "对端已确认" : "";
+    if (remote) {
+      const source = snapshotOrigin[remote.origin.source_kind];
+      badge.textContent += (badge.textContent ? " · " : "") + source + "来源 · 快照只读";
+      if (remote.created_at) detailSpan.textContent += " · 创建：" + remote.created_at;
+      if (remote.updated_at) detailSpan.textContent += " · 更新：" + remote.updated_at;
+    }
 
     subRow.append(detailSpan, badge);
     li.append(topRow, subRow);
     tripExpenseListEl.appendChild(li);
-    if (!manualSyncFixture) continue;
+    if (!manualSyncFixture || !local) continue;
     const actions = document.createElement("div");
     actions.className = "trip-actions";
     for (const lookup of [false, true]) {
       const button = document.createElement("button");
       button.className = "tf-button";
-      button.id = (lookup ? "trip-query-" : "trip-send-") + item.operation_id;
-      button.textContent = lookup ? "查询桌面回执" : item.delivery_state === "confirmed" ? "重投原文" : "发送到桌面";
+      button.id = (lookup ? "trip-query-" : "trip-send-") + local.operation_id;
+      button.textContent = lookup ? "查询桌面回执" : local.delivery_state === "confirmed" ? "重投原文" : "发送到桌面";
       button.onclick = async () => {
         tripSyncStatusEl.textContent = lookup ? "正在查询桌面回执…" : "正在发送已保存的原文…";
         for (const control of actions.querySelectorAll("button")) control.disabled = true;
         try {
-          const result = await pairing.exchangeExpense({ operationId: item.operation_id, lookup });
+          const result = await pairing.exchangeExpense({ operationId: local.operation_id, lookup });
           renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
           tripSyncStatusEl.textContent += " · " + (lookup ? "查询确认" : result.replayed ? "原回执重放" : "投递确认") + " " + result.revision;
         } catch (error) {
@@ -2099,7 +2191,7 @@ async function init(): Promise<void> {
     runtimeEl.dataset.ready = "true";
     setControlsEnabled(true);
     syncReady = true;
-    void foregroundSync.wake();
+    wakeLedgerSync();
   } catch (error) {
     runtimeEl.textContent = "原生桥初始化失败";
     errorEl.textContent = error instanceof Error ? error.message : String(error);
@@ -2110,6 +2202,7 @@ void init();
 
 const pairing = registerPlugin<{
   syncForeground(): Promise<ForegroundSyncResult>;
+  refreshExpenseSnapshot(): Promise<ForegroundSyncResult>;
   pullPatch(): Promise<{ available: boolean; replayed: boolean; revision: string; rawSha256: string }>;
   confirmPatch(): Promise<{ alreadyConfirmed: boolean }>;
   preview(data: { display: string }): Promise<{ trip: ManagerTrip; sourceDeviceId: string }>;
@@ -2242,6 +2335,7 @@ pairConfirm.onclick = () => pairingAction(async () => {
     clearReview();
   }
   foregroundSync.paired();
+  snapshotSync.paired();
   hasPatchReceipt = false;
   pendingSas = "";
   return managerPairing ? "配对已完成，请在桌面授权旅行" : "配对已完成";

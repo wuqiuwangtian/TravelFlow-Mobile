@@ -66,6 +66,18 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private static JSONObject requestBytes(JSONObject peer, String route, byte[] body, boolean authenticated) throws Exception {
+        JSONObject reply = new JSONObject(requestText(peer, route, body, authenticated, 32768));
+        if (!reply.getBoolean("ok")) throw httpFailure(200, reply);
+        return reply;
+    }
+
+    private static Failure httpFailure(int status, JSONObject reply) {
+        String code = reply.optString("error");
+        return new Failure("HTTP_" + status + "_" + (code.matches("[a-z_]{1,48}") ? code : "rejected"));
+    }
+
+    private static String requestText(JSONObject peer, String route, byte[] body, boolean authenticated,
+            int maxResponseBytes) throws Exception {
         String pin = peer.getString("pin");
         X509TrustManager trust = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -109,15 +121,17 @@ public class DesktopPairingPlugin extends Plugin {
                 byte[] buf = new byte[2048];
                 int n;
                 while ((n = stream.read(buf)) != -1) {
-                    if (bytes.size() + n > 32768) throw new Failure("invalid_response");
+                    if (bytes.size() + n > maxResponseBytes) throw new Failure("invalid_response");
                     bytes.write(buf, 0, n);
                 }
-                JSONObject reply = new JSONObject(bytes.toString("UTF-8"));
-                if (status != 200 || !reply.getBoolean("ok")) {
-                    String code = reply.optString("error");
-                    throw new Failure("HTTP_" + status + "_" + (code.matches("[a-z_]{1,48}") ? code : "rejected"));
+                String text;
+                try {
+                    text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString();
+                } catch (java.nio.charset.CharacterCodingException invalid) {
+                    throw new Failure("invalid_response");
                 }
-                return reply;
+                if (status != 200) throw httpFailure(status, new JSONObject(text));
+                return text;
             }
         } finally { conn.disconnect(); }
     }
@@ -483,6 +497,33 @@ public class DesktopPairingPlugin extends Plugin {
         result.put("changed", changed);
         if (reason != null) result.put("reason", reason);
         return result;
+    }
+
+    @PluginMethod public void refreshExpenseSnapshot(PluginCall call) {
+        execute(call, () -> {
+            if (!inForeground || readClaim() != null) return syncResult("idle", null, false);
+            try {
+                JSONObject peer = saved();
+                // A create conflict only blocks that write path. A revoked credential blocks both.
+                String halt = peer.optString("syncStop");
+                if (halt.equals("HTTP_403_device_revoked") || halt.equals("HTTP_401_unauthorized"))
+                    return syncResult("blocked", halt, false);
+                String raw = requestText(peer, "/exchange/expense-snapshot", null, true, 4 * 1024 * 1024);
+                boolean changed = OfflineTripLedgerStore.importSnapshot(ledgerDir(), raw);
+                return syncResult("synced", null, changed);
+            } catch (Exception e) {
+                String code = syncError(e);
+                if (code.equals("not_paired")) return syncResult("unpaired", code, false);
+                if (code.equals("HTTP_403_unauthorized") || code.equals("HTTP_403_exchange_not_authorized"))
+                    return syncResult("idle", code, false);
+                if (code.equals("HTTP_401_unauthorized") || code.equals("HTTP_403_device_revoked"))
+                    return syncResult("blocked", code, false);
+                if (e instanceof IllegalArgumentException && ("snapshot_scope_mismatch".equals(e.getMessage())
+                        || "snapshot_revision_conflict".equals(e.getMessage()) || "snapshot_identity_conflict".equals(e.getMessage())
+                        || "invalid_expense_snapshot".equals(e.getMessage()))) code = e.getMessage();
+                return syncResult("retry", code, false);
+            }
+        });
     }
 
     @PluginMethod public void syncForeground(PluginCall call) {
