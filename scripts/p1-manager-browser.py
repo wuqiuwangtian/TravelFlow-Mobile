@@ -126,6 +126,21 @@ class ManagerPage:
                     kind="refund", status="received", currency="USD", amount_cents=30))
                 db.execute("UPDATE plans SET itinerary=? WHERE version_id=?", (json.dumps(plan), revision))
             return {"revision": revision}
+        if action == "itinerary-permission":
+            allow = request["allow"]
+            selector = "sync-itinerary-grant" if allow else "sync-itinerary-revoke"
+            card.locator(f'[data-action="{selector}"]').click()
+            expect(card).to_contain_text("行程可读" if allow else "行程关闭")
+            return self.status()
+        if action == "itinerary-days-fixture":
+            # A fresh revision in this test manager's disposable copy. The phone has never read it.
+            database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+            with sqlite3.connect(database) as db:
+                row = db.execute("SELECT itinerary FROM plans WHERE version_id=?", (request["revision"],)).fetchone()
+                plan = json.loads(row[0])
+                plan["days"] = request["days"]
+                db.execute("UPDATE plans SET itinerary=? WHERE version_id=?", (json.dumps(plan), request["revision"]))
+            return {}
         if action == "grant-snapshot":
             card.locator('[data-action="sync-snapshot-grant"]').click()
             expect(card).to_contain_text("快照可读")

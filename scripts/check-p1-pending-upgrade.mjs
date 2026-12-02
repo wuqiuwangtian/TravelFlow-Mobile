@@ -36,7 +36,7 @@ export async function checkPendingUpgrade({ ctx, before, inspect, sql, phone, re
   assert.equal(desktopAfterCommit.receipts.length, before.receipts.length + 1);
 
   await upgrade();
-  assert.equal(sql("PRAGMA user_version"), "5");
+  assert.equal(sql("PRAGMA user_version"), "6");
   assert.equal(localRows(), localBytes);
   const migrated = await phone("inspect()");
   assert.deepEqual([migrated.expenseCount, migrated.totalCents, migrated.outboxCount, migrated.headRevisionId],

@@ -2,7 +2,6 @@ package org.travelflow.p1bridge;
 
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -39,21 +38,8 @@ final class ExpenseSnapshot {
 
     // The strict parser rejects duplicate keys and retains exact integers before digesting.
     static JSONObject parse(String raw) throws Exception {
-        Map<String, Object> envelope = OfflineTripLedgerStore.parseSnapshotEnvelope(raw);
-        require(Boolean.TRUE.equals(envelope.get("ok"))
-                && "read_only".equals(envelope.get("access_mode"))
-                && "travelflow.expense-snapshot-candidate".equals(envelope.get("contract_id"))
-                && "0.1.0-candidate.1".equals(envelope.get("contract_version"))
-                && envelope.containsKey("shared_contract_version") && envelope.get("shared_contract_version") == null
-                && envelope.get("snapshot") instanceof Map);
-        Map<?, ?> snapshot = (Map<?, ?>) envelope.get("snapshot");
-        Object digest = snapshot.remove("snapshot_sha256");
-        StringBuilder canonical = new StringBuilder();
-        OfflineTripLedgerStore.appendCanonicalValue(canonical, snapshot);
-        String document = "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"snapshot\",\"intent\":"
-                + canonical + "}";
-        require(BridgeCreateLedgerStore.sha256Hex(document).equals(digest));
-        JSONObject body = new JSONObject(canonical.toString()).put("snapshot_sha256", digest);
+        JSONObject body = OfflineTripLedgerStore.verifiedSnapshotBody(raw, "travelflow.expense-snapshot-candidate",
+                "snapshot", "invalid_expense_snapshot");
         for (String field : Arrays.asList("dataset_id", "travel_id", "branch_id", "revision_id"))
             require(!text(body, field).isEmpty());
         integer(body, "revision_seq", 0, SAFE);

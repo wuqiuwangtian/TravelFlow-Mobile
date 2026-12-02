@@ -1,3 +1,4 @@
+import { fingerprintItineraryFixture } from "../prototypes/p1-canonical/intent.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
@@ -73,3 +74,12 @@ verifyExpenseSnapshot("expense-patch-candidate.2", "99168dc8137e38e7c654b7571f83
 
 // Independently pinned at desktop bd3749e2f4a4ddcca867d6631a086afd74f40d73.
 verifyExpenseSnapshot("expense-snapshot-candidate", "f2a7925ed6fa71af220797f559714454f90311cdb33c64d22cb1d49f492deb4e");
+
+// Day itinerary candidate at desktop b25f00ebf3fa868ba59ebf210d04f8731521fe1c.
+const itinerary = verifyExpenseSnapshot("itinerary-day-snapshot-candidate", "66c4aa5e95493d96453411de0ae25812027371a55fdb4c6990269e69f1eb3c59");
+const examples = itinerary.json("canonical-digests.json").cases;
+for (const example of examples) {
+  const actual = fingerprintItineraryFixture(Buffer.from(example.raw_json));
+  for (const key of ["canonical_json", "canonical_utf8_hex", "sha256"]) assert.equal(actual[key], example[key], example.id);
+}
+console.log(`Verified day itinerary manifest and ${examples.length} canonical digests.`);

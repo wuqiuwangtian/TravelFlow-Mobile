@@ -50,6 +50,8 @@ def cases():
         del body["snapshot_sha256"]
         body["snapshot_sha256"] = hashlib.sha256(wrap("snapshot", body).encode()).hexdigest()
         fixtures[key] = reply
+    itinerary = ROOT / "vendor/contracts/itinerary-day-snapshot-candidate/normative-vectors.json"
+    fixtures["itinerary"] = [s["expected"]["response"] for s in json.loads(itinerary.read_text())["scenarios"]]
     return fixtures
 
 

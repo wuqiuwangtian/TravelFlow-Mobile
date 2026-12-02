@@ -499,7 +499,17 @@ public class DesktopPairingPlugin extends Plugin {
         return result;
     }
 
+    private interface ImportSnapshot { boolean apply(File dir, String raw) throws Exception; }
+
     @PluginMethod public void refreshExpenseSnapshot(PluginCall call) {
+        refreshSnapshot(call, "/exchange/expense-snapshot", OfflineTripLedgerStore::importSnapshot);
+    }
+
+    @PluginMethod public void refreshItinerarySnapshot(PluginCall call) {
+        refreshSnapshot(call, "/exchange/itinerary-snapshot", OfflineTripLedgerStore::importItinerarySnapshot);
+    }
+
+    private void refreshSnapshot(PluginCall call, String route, ImportSnapshot adopt) {
         execute(call, () -> {
             if (!inForeground || readClaim() != null) return syncResult("idle", null, false);
             try {
@@ -508,8 +518,8 @@ public class DesktopPairingPlugin extends Plugin {
                 String halt = peer.optString("syncStop");
                 if (halt.equals("HTTP_403_device_revoked") || halt.equals("HTTP_401_unauthorized"))
                     return syncResult("blocked", halt, false);
-                String raw = requestText(peer, "/exchange/expense-snapshot", null, true, 4 * 1024 * 1024);
-                boolean changed = OfflineTripLedgerStore.importSnapshot(ledgerDir(), raw);
+                String raw = requestText(peer, route, null, true, 4 * 1024 * 1024);
+                boolean changed = adopt.apply(ledgerDir(), raw);
                 return syncResult("synced", null, changed);
             } catch (Exception e) {
                 String code = syncError(e);
@@ -518,9 +528,10 @@ public class DesktopPairingPlugin extends Plugin {
                     return syncResult("idle", code, false);
                 if (code.equals("HTTP_401_unauthorized") || code.equals("HTTP_403_device_revoked"))
                     return syncResult("blocked", code, false);
-                if (e instanceof IllegalArgumentException && ("snapshot_scope_mismatch".equals(e.getMessage())
-                        || "snapshot_revision_conflict".equals(e.getMessage()) || "snapshot_identity_conflict".equals(e.getMessage())
-                        || "invalid_expense_snapshot".equals(e.getMessage()))) code = e.getMessage();
+                if (e instanceof IllegalArgumentException && Arrays.asList("snapshot_scope_mismatch",
+                        "snapshot_revision_conflict", "snapshot_identity_conflict", "invalid_expense_snapshot",
+                        "itinerary_scope_mismatch", "itinerary_revision_conflict", "invalid_itinerary_snapshot")
+                        .contains(e.getMessage())) code = e.getMessage();
                 return syncResult("retry", code, false);
             }
         });

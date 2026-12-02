@@ -75,7 +75,7 @@ final class OfflineTripLedgerStore {
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, true)) {
             db.beginTransaction();
             try {
-                if (db.getVersion() > 5) throw new IllegalStateException("Offline ledger requires a newer app");
+                if (db.getVersion() > 6) throw new IllegalStateException("Offline ledger requires a newer app");
                 db.execSQL("CREATE TABLE IF NOT EXISTS branch_head("
                         + "id INTEGER PRIMARY KEY CHECK(id=1), "
                         + "dataset_id TEXT NOT NULL, "
@@ -172,6 +172,11 @@ final class OfflineTripLedgerStore {
                             + "revision_seq INTEGER NOT NULL, snapshot_sha256 TEXT NOT NULL, body BLOB NOT NULL)");
                     db.execSQL("CREATE TABLE snapshot_items(entity_id TEXT PRIMARY KEY NOT NULL, self_operation_id TEXT UNIQUE)");
                     db.setVersion(5);
+                }
+                if (db.getVersion() == 5) {
+                    db.execSQL("CREATE TABLE itinerary_snapshot(id INTEGER PRIMARY KEY CHECK(id=1), revision_id TEXT NOT NULL, "
+                            + "revision_seq INTEGER NOT NULL, snapshot_sha256 TEXT NOT NULL, body BLOB NOT NULL)");
+                    db.setVersion(6);
                 }
                 if (trip != null) {
                     db.execSQL("INSERT OR REPLACE INTO manager_binding(id,trip_json,source_device_id,credential) VALUES(1,?,?,?)",
@@ -600,6 +605,22 @@ final class OfflineTripLedgerStore {
         Map<String, Object> object = asObject(new StrictJsonParser(raw, true).parseDocument());
         if (object == null) throw new IllegalArgumentException("invalid_json");
         return object;
+    }
+
+    static JSONObject verifiedSnapshotBody(String raw, String contract, String channel, String error) throws Exception {
+        Map<String, Object> envelope = parseSnapshotEnvelope(raw);
+        if (!Boolean.TRUE.equals(envelope.get("ok")) || !"read_only".equals(envelope.get("access_mode"))
+                || !contract.equals(envelope.get("contract_id")) || !"0.1.0-candidate.1".equals(envelope.get("contract_version"))
+                || !envelope.containsKey("shared_contract_version") || envelope.get("shared_contract_version") != null
+                || !(envelope.get("snapshot") instanceof Map)) throw new IllegalArgumentException(error);
+        Map<?, ?> snapshot = (Map<?, ?>) envelope.get("snapshot");
+        Object digest = snapshot.remove("snapshot_sha256");
+        StringBuilder canonical = new StringBuilder();
+        appendCanonicalValue(canonical, snapshot);
+        String document = "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"" + channel
+                + "\",\"intent\":" + canonical + "}";
+        if (!BridgeCreateLedgerStore.sha256Hex(document).equals(digest)) throw new IllegalArgumentException(error);
+        return new JSONObject(canonical.toString()).put("snapshot_sha256", digest);
     }
 
     static void appendCanonicalValue(StringBuilder sb, Object value) {
@@ -1173,6 +1194,39 @@ final class OfflineTripLedgerStore {
             + " AND r.operation_id=o.operation_id AND r.intent_json=o.canonical_intent_json"
             + " AND r.result_revision_id=o.result_revision_id";
 
+    private static String boundSnapshotSource(SQLiteDatabase db, JSONObject snapshot, String error) throws Exception {
+        try (Cursor scope = db.rawQuery("SELECT source_device_id FROM manager_binding JOIN branch_head "
+                + "ON manager_binding.id=branch_head.id WHERE dataset_id=? AND travel_id=? AND branch_id=?",
+                new String[]{snapshot.getString("dataset_id"), snapshot.getString("travel_id"), snapshot.getString("branch_id")})) {
+            if (!scope.moveToFirst()) throw new IllegalArgumentException(error);
+            return scope.getString(0);
+        }
+    }
+
+    static boolean importItinerarySnapshot(File dir, String response) throws Exception {
+        JSONObject snapshot = ItinerarySnapshot.parse(response);
+        String revision = snapshot.getString("revision_id");
+        String digest = snapshot.getString("snapshot_sha256");
+        long seq = snapshot.getLong("revision_seq");
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.beginTransaction();
+            try {
+                boundSnapshotSource(db, snapshot, "itinerary_scope_mismatch");
+                try (Cursor old = db.rawQuery("SELECT revision_seq,revision_id,snapshot_sha256 FROM itinerary_snapshot WHERE id=1", null)) {
+                    if (old.moveToFirst()) {
+                        if (digest.equals(old.getString(2))) return false;
+                        if (seq <= old.getLong(0) || revision.equals(old.getString(1)))
+                            throw new IllegalArgumentException("itinerary_revision_conflict");
+                    }
+                }
+                db.execSQL("INSERT OR REPLACE INTO itinerary_snapshot(id,revision_id,revision_seq,snapshot_sha256,body) "
+                        + "VALUES(1,?,?,?,?)", new Object[]{revision, seq, digest, snapshot.toString().getBytes(StandardCharsets.UTF_8)});
+                db.setTransactionSuccessful();
+                return true;
+            } finally { db.endTransaction(); }
+        }
+    }
+
     static boolean importSnapshot(File dir, String response) throws Exception {
         JSONObject snapshot = ExpenseSnapshot.parse(response);
         String revision = snapshot.getString("revision_id");
@@ -1181,14 +1235,7 @@ final class OfflineTripLedgerStore {
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
             db.beginTransaction();
             try {
-                String source;
-                try (Cursor scope = db.rawQuery("SELECT source_device_id FROM manager_binding JOIN branch_head "
-                        + "ON manager_binding.id=branch_head.id WHERE dataset_id=? AND travel_id=? AND branch_id=?",
-                        new String[]{snapshot.getString("dataset_id"), snapshot.getString("travel_id"),
-                                snapshot.getString("branch_id")})) {
-                    if (!scope.moveToFirst()) throw new IllegalArgumentException("snapshot_scope_mismatch");
-                    source = scope.getString(0);
-                }
+                String source = boundSnapshotSource(db, snapshot, "snapshot_scope_mismatch");
                 try (Cursor old = db.rawQuery("SELECT revision_seq,revision_id,snapshot_sha256 FROM expense_snapshot WHERE id=1", null)) {
                     if (old.moveToFirst()) {
                         if (digest.equals(old.getString(2))) return false;
@@ -1241,24 +1288,31 @@ final class OfflineTripLedgerStore {
     }
 
     private static void readSnapshot(SQLiteDatabase db, JSObject data) throws Exception {
+        JSONObject expense = readCachedBody(db, "expense_snapshot");
+        JSONObject itinerary = readCachedBody(db, "itinerary_snapshot");
+        data.put("desktopSnapshot", expense == null ? JSONObject.NULL : expense);
+        data.put("itinerarySnapshot", itinerary == null ? JSONObject.NULL : itinerary);
         JSArray matches = new JSArray();
         data.put("snapshotLocalMatches", matches);
-        data.put("desktopSnapshot", JSONObject.NULL);
-        long length = BridgeLedgerStore.queryLong(db, "SELECT COALESCE(MAX(length(body)),0) FROM expense_snapshot", null);
-        if (length == 0) return;
+        if (expense == null) return;
+        try (Cursor rows = db.rawQuery("SELECT s.self_operation_id" + MATCH_LOCAL_RECEIPT + " ORDER BY e.seq", null)) {
+            while (rows.moveToNext()) matches.put(rows.getString(0));
+        }
+    }
+
+    private static JSONObject readCachedBody(SQLiteDatabase db, String table) throws Exception {
+        long length = BridgeLedgerStore.queryLong(db, "SELECT COALESCE(MAX(length(body)),0) FROM " + table, null);
+        if (length == 0) return null;
         // A snapshot can exceed a single Android CursorWindow. Read bounded BLOB slices in this transaction.
         java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream(Math.toIntExact(length));
         for (long pos = 1; pos <= length; pos += 262144) {
-            try (Cursor part = db.rawQuery("SELECT substr(body,?,262144) FROM expense_snapshot WHERE id=1",
+            try (Cursor part = db.rawQuery("SELECT substr(body,?,262144) FROM " + table + " WHERE id=1",
                     new String[]{Long.toString(pos)})) {
                 if (!part.moveToFirst()) throw new IllegalStateException("Missing snapshot");
                 raw.write(part.getBlob(0));
             }
         }
-        data.put("desktopSnapshot", new JSONObject(raw.toString("UTF-8")));
-        try (Cursor rows = db.rawQuery("SELECT s.self_operation_id" + MATCH_LOCAL_RECEIPT + " ORDER BY e.seq", null)) {
-            while (rows.moveToNext()) matches.put(rows.getString(0));
-        }
+        return new JSONObject(raw.toString("UTF-8"));
     }
 
     private static JSObject emptyLedger() {
@@ -1266,6 +1320,7 @@ final class OfflineTripLedgerStore {
         data.put("callerPid", Process.myPid());
         data.put("initialized", false);
         data.put("desktopSnapshot", JSONObject.NULL);
+        data.put("itinerarySnapshot", JSONObject.NULL);
         data.put("snapshotLocalMatches", new JSArray());
         data.put("expenseCount", 0);
         data.put("totalCents", 0L);

@@ -41,6 +41,31 @@ public final class SnapshotStoreCheck {
             check(parsed.getString("snapshot_sha256").equals(reply.getJSONObject("snapshot").getString("snapshot_sha256")), "ES0" + (i + 1));
         }
 
+        JSONArray itineraries = cases.getJSONArray("itinerary");
+        for (int i = 0; i < itineraries.length(); i++) {
+            JSONObject reply = itineraries.getJSONObject(i);
+            File isolated = new File(args[0], "itinerary-" + i);
+            if (reply.getBoolean("ok")) {
+                JSONObject snapshot = reply.getJSONObject("snapshot");
+                JSONObject binding = new JSONObject(cases.getJSONObject("trip").toString());
+                for (String field : new String[]{"dataset_id", "travel_id", "branch_id"})
+                    binding.put(field, snapshot.getString(field));
+                OfflineTripLedgerStore.bindManager(isolated, binding, "android-business-A", new byte[]{1});
+                check(OfflineTripLedgerStore.importItinerarySnapshot(isolated, reply.toString()), "itinerary adoption " + i);
+                JSONObject saved = OfflineTripLedgerStore.inspectLedger(isolated).getJSONObject("itinerarySnapshot");
+                check(snapshot.getString("snapshot_sha256").equals(saved.getString("snapshot_sha256")), "itinerary digest " + i);
+                check(!OfflineTripLedgerStore.importItinerarySnapshot(isolated, reply.toString()), "duplicate itinerary " + i);
+            } else {
+                try {
+                    OfflineTripLedgerStore.importItinerarySnapshot(isolated, reply.toString());
+                } catch (IllegalArgumentException expected) {
+                    continue;
+                }
+                throw new AssertionError("Accepted rejected itinerary " + i);
+            }
+        }
+        System.out.println("Day itinerary vectors IS01–06 adopted and reopened; IS07 rejected");
+
         JSONObject trip = cases.getJSONObject("trip");
         OfflineTripLedgerStore.bindManager(dir, trip, "android-business-A", new byte[]{1});
         reject(dir, vectors.getJSONObject(8), "invalid_expense_snapshot");
@@ -72,6 +97,21 @@ public final class SnapshotStoreCheck {
         check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "wire changed");
         check("1|1|1".equals(sql(dir, "SELECT (SELECT count(*) FROM receipts)||'|'||(SELECT count(*) FROM expenses)||'|'||"
                 + "(SELECT count(*) FROM outbox WHERE delivery_state='pending_send')")), "unexpected financial writes");
+        // v6 adds only the itinerary cache table. Recreate the v5 schema around a
+        // real expense snapshot and a frozen pending command, then reopen normally.
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.execSQL("DROP TABLE itinerary_snapshot");
+            db.setVersion(5);
+        }
+        OfflineTripLedgerStore.ensureInitialized(dir, trip.getString("dataset_id"), trip.getString("travel_id"),
+                trip.getString("branch_id"), trip.getString("current_revision_id"), "fixture");
+        JSONObject migrated = OfflineTripLedgerStore.inspectLedger(dir);
+        check("6".equals(sql(dir, "PRAGMA user_version")), "migration version");
+        check(migrated.isNull("itinerarySnapshot"), "unexpected itinerary on upgrade");
+        check(hash.equals(migrated.getJSONObject("desktopSnapshot").getString("snapshot_sha256")), "expense cache on upgrade");
+        check(local.equals(migrated.getJSONArray("outbox").toString()), "pending command on upgrade");
+        check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "wire on upgrade");
+        System.out.println("v5 cache and pending wire preserved after v6 migration");
         System.out.println("ES01–08 verified, ES09 rejected; first wire baseline, pending receipt dedup, duplicate refresh and five rollback cases passed");
     }
 }

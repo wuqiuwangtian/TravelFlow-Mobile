@@ -737,3 +737,15 @@ diff -r "$snapshot_tmp/contracts/expense-snapshot-candidate" vendor/contracts/ex
 ```
 
 金额展示的宿主检查为 `node scripts/check-expense-snapshot-display.mjs`。要在隔离 API 35 上单独核对原生摘要、错配回滚与待发原文，使用同一次构建的生成工程执行 `python3 scripts/check-p1-snapshot-native.py --serial emulator-5580 --project "$project"`。
+
+### 按天行程离线读取
+
+`pnpm check:contracts` 从移动仓快照校验桌面提交 `b25f00ebf3fa868ba59ebf210d04f8731521fe1c` 的候选清单、文件集合和五组规范化摘要。在已构建的工程上运行 `python3 scripts/check-p1-snapshot-native.py --serial emulator-5580 --project "$project"`，可通过 APK 中的实际原生实现逐项检查 IS01–IS07。
+
+使用上述 Windows 管理页与 API 35 的运行环境，以同一份无旅行种子的 APK 执行端到端验收：
+
+```sh
+node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+  --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+  --apk "$project/android/app/build/outputs/apk/debug/app-debug.apk" --itinerary
+```

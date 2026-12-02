@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from "./capacitor-core.js";
 import { createForegroundSync, type ForegroundSyncResult } from "./foreground-sync.js";
+import { renderItinerary, type ItinerarySnapshot } from "./itinerary-snapshot.js";
 import { rowAmount, snapshotAmounts, snapshotOrigin, type DesktopSnapshot, type SnapshotExpense } from "./expense-snapshot.js";
 import { summarizeLedger } from "./ledger-core.js";
 import {
@@ -377,6 +378,7 @@ interface ManagerTrip {
 
 interface OfflineTripLedgerState {
   desktopSnapshot?: DesktopSnapshot | null;
+  itinerarySnapshot?: ItinerarySnapshot | null;
   snapshotLocalMatches?: string[];
   syncedDesktopRevisionId?: string | null;
   initialized: boolean;
@@ -1757,49 +1759,68 @@ function syncMessage(result: ForegroundSyncResult): string {
 }
 
 const snapshotStatus = byId<HTMLParagraphElement>("trip-snapshot-status");
-const snapshotRefresh = byId<HTMLButtonElement>("trip-snapshot-refresh");
-let snapshotDirty = false;
-const canReadSnapshot = () => syncReady && managerPairing && !!currentTripState?.initialized && !manualSyncFixture
-  && !pagePaused && !document.hidden && navigator.onLine;
+const itineraryStatus = byId<HTMLParagraphElement>("trip-itinerary-status");
 
-const snapshotSync = createForegroundSync({
-  pollMs: 15000,
-  available: canReadSnapshot,
-  exchange: () => pairing.refreshExpenseSnapshot(),
-  present: async (result) => {
-    const reason = result.reason;
-    if (result.state === "synced") {
-      snapshotDirty ||= !!result.changed;
-      if (snapshotDirty || !currentTripState?.desktopSnapshot) {
-        renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
-        snapshotDirty = false;
+function snapshotReader(options: {
+  label: string;
+  grant: string;
+  status: HTMLParagraphElement;
+  refresh: HTMLButtonElement;
+  exchange: () => Promise<ForegroundSyncResult>;
+  cached: () => boolean;
+}) {
+  const { label, grant, status, refresh } = options;
+  let needsRead = false;
+  const sync = createForegroundSync({
+    pollMs: 15000,
+    available: () => syncReady && managerPairing && !!currentTripState?.initialized && !manualSyncFixture
+      && !pagePaused && !document.hidden && navigator.onLine,
+    exchange: options.exchange,
+    present: async (result) => {
+      const reason = result.reason;
+      if (result.state === "synced") {
+        needsRead ||= !!result.changed;
+        if (needsRead || !options.cached()) {
+          renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
+          needsRead = false;
+        }
+        status.dataset.state = "saved";
+        status.textContent = `已保存桌面${label}，可离线查看`;
+      } else if (reason === "HTTP_403_unauthorized") {
+        status.dataset.state = "unauthorized";
+        status.textContent = `请在桌面管理页开启${grant}。记账和单笔同步仍可使用。`;
+      } else if (reason === "HTTP_403_exchange_not_authorized") {
+        status.dataset.state = "unauthorized";
+        status.textContent = `请先在桌面管理页授权本次旅行，再开启${grant}。`;
+      } else if (reason) {
+        status.dataset.state = reason === "HTTP_403_device_revoked" ? "revoked" : "error";
+        status.textContent = reason === "HTTP_403_device_revoked" ? `桌面已撤销此设备，已保存的${label}仍可查看`
+          : reason === "HTTP_404_not_found" ? `当前桌面版本尚不支持${label}快照`
+          : `未能更新桌面${label}快照，已保存的数据仍可查看（${reason}）`;
       }
-      snapshotStatus.dataset.state = "saved";
-      snapshotStatus.textContent = "已保存桌面消费，可离线查看";
-    } else if (reason === "HTTP_403_unauthorized") {
-      snapshotStatus.dataset.state = "unauthorized";
-      snapshotStatus.textContent = "请在桌面管理页开启消费快照读取授权。记账和单笔同步仍可使用。";
-    } else if (reason === "HTTP_403_exchange_not_authorized") {
-      snapshotStatus.dataset.state = "unauthorized";
-      snapshotStatus.textContent = "请先在桌面管理页授权本次旅行，再开启消费快照读取授权。";
-    } else if (reason) {
-      snapshotStatus.dataset.state = reason === "HTTP_403_device_revoked" ? "revoked" : "error";
-      snapshotStatus.textContent = reason === "HTTP_403_device_revoked" ? "桌面已撤销此设备，已保存的账目仍可查看"
-        : reason === "HTTP_404_not_found" ? "当前桌面版本尚不支持消费快照"
-        : `未能更新桌面消费快照，已保存的数据仍可查看（${reason}）`;
+      refresh.disabled = result.state === "blocked";
+    },
+  });
+  refresh.onclick = () => {
+    if (!navigator.onLine) {
+      status.dataset.state = "offline";
+      status.textContent = options.cached() ? `手机处于离线状态，正在显示已保存的桌面${label}` : `手机处于离线状态，请联网后读取桌面${label}`;
+      return;
     }
-    snapshotRefresh.disabled = result.state === "blocked";
-  },
+    void sync.wake();
+  };
+  return sync;
+}
+
+const snapshotSync = snapshotReader({
+  label: "消费", grant: "消费快照读取授权", status: snapshotStatus, refresh: byId("trip-snapshot-refresh"),
+  exchange: () => pairing.refreshExpenseSnapshot(), cached: () => !!currentTripState?.desktopSnapshot,
 });
 
-snapshotRefresh.onclick = () => {
-  if (!navigator.onLine) {
-    snapshotStatus.dataset.state = "offline";
-    snapshotStatus.textContent = currentTripState?.desktopSnapshot ? "手机处于离线状态，正在显示已保存的桌面消费" : "手机处于离线状态，请联网后读取桌面消费";
-    return;
-  }
-  void snapshotSync.wake();
-};
+const itinerarySync = snapshotReader({
+  label: "行程", grant: "行程读取授权", status: itineraryStatus, refresh: byId("trip-itinerary-refresh"),
+  exchange: () => pairing.refreshItinerarySnapshot(), cached: () => !!currentTripState?.itinerarySnapshot,
+});
 
 const foregroundSync = createForegroundSync({
   available: () => syncReady && !!currentTripState?.initialized && !manualSyncFixture && !pagePaused && !document.hidden && navigator.onLine,
@@ -1823,11 +1844,13 @@ const foregroundSync = createForegroundSync({
 function wakeLedgerSync() {
   void foregroundSync.wake();
   void snapshotSync.wake();
+  void itinerarySync.wake();
 }
 
 function stopLedgerTimers() {
   foregroundSync.cancelTimer();
   snapshotSync.cancelTimer();
+  itinerarySync.cancelTimer();
 }
 
 function pauseForegroundSync() {
@@ -1850,8 +1873,48 @@ window.addEventListener("pageshow", resumeForegroundSync);
 window.addEventListener("offline", stopLedgerTimers);
 window.addEventListener("online", wakeLedgerSync);
 
+let showItinerary = false;
+let renderedItineraryDigest = "";
+const ledgerSwitch = byId<HTMLButtonElement>("trip-show-ledger");
+const itinerarySwitch = byId<HTMLButtonElement>("trip-show-itinerary");
+function renderTripView() {
+  const bound = managerPairing && !!currentTripState?.initialized;
+  const active = bound && showItinerary;
+  byId("trip-view-switch").classList.toggle("hidden", !bound);
+  byId("offline-trip-section").classList.toggle("hidden", active);
+  byId("trip-itinerary").classList.toggle("hidden", !active);
+  itinerarySwitch.setAttribute("aria-pressed", String(active));
+  ledgerSwitch.setAttribute("aria-pressed", String(!active));
+  itinerarySwitch.dataset.variant = active ? "primary" : "secondary";
+  ledgerSwitch.dataset.variant = active ? "secondary" : "primary";
+  if (!active) return;
+  const snapshot = currentTripState?.itinerarySnapshot;
+  if (snapshot && renderedItineraryDigest !== snapshot.snapshot_sha256) {
+    renderItinerary(snapshot, byId("trip-itinerary-days"), byId("trip-itinerary-summary"), byId("trip-itinerary-coverage"));
+    renderedItineraryDigest = snapshot.snapshot_sha256;
+  }
+  if (!itineraryStatus.dataset.state) {
+    if (snapshot) {
+      itineraryStatus.dataset.state = "saved";
+      itineraryStatus.textContent = "正在显示本机已保存的桌面行程";
+    } else {
+      itineraryStatus.textContent = "尚未保存桌面行程";
+    }
+  }
+}
+ledgerSwitch.onclick = () => {
+  showItinerary = false;
+  renderTripView();
+};
+itinerarySwitch.onclick = () => {
+  showItinerary = true;
+  renderTripView();
+  void itinerarySync.wake();
+};
+
 function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
   currentTripState = state;
+  renderTripView();
   byId("trip-snapshot").classList.toggle("hidden", !managerPairing || !state.initialized);
   tripOpenEntryBtn.disabled = !state.initialized;
   if (!state.initialized) {
@@ -2128,8 +2191,8 @@ tripEntrySaveBtn.addEventListener("click", () => {
   submitRawStrings: (rawCommandJson: string, canonicalIntentJson: string) =>
     bridge.saveOfflineTripExpense({ rawCommandJson, canonicalIntentJson }),
   getUiState: () => ({
-    ledgerViewVisible: !tripLedgerViewEl.classList.contains("hidden"),
-    entryViewVisible: !tripEntryViewEl.classList.contains("hidden"),
+    ledgerViewVisible: !showItinerary && !tripLedgerViewEl.classList.contains("hidden"),
+    entryViewVisible: !showItinerary && !tripEntryViewEl.classList.contains("hidden"),
     metaText: tripMetaEl.textContent ?? "",
     summaryText: tripSummaryEl.textContent ?? "",
     syncStatusText: tripSyncStatusEl.textContent ?? "",
@@ -2203,6 +2266,7 @@ void init();
 const pairing = registerPlugin<{
   syncForeground(): Promise<ForegroundSyncResult>;
   refreshExpenseSnapshot(): Promise<ForegroundSyncResult>;
+  refreshItinerarySnapshot(): Promise<ForegroundSyncResult>;
   pullPatch(): Promise<{ available: boolean; replayed: boolean; revision: string; rawSha256: string }>;
   confirmPatch(): Promise<{ alreadyConfirmed: boolean }>;
   preview(data: { display: string }): Promise<{ trip: ManagerTrip; sourceDeviceId: string }>;
@@ -2336,6 +2400,7 @@ pairConfirm.onclick = () => pairingAction(async () => {
   }
   foregroundSync.paired();
   snapshotSync.paired();
+  itinerarySync.paired();
   hasPatchReceipt = false;
   pendingSas = "";
   return managerPairing ? "配对已完成，请在桌面授权旅行" : "配对已完成";

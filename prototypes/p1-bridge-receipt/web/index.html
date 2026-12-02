@@ -26,12 +26,32 @@
     .trip-item-sub { font-size: .85rem; color: var(--tf-muted); margin-top: .25rem; }
     .trip-field { width: 100%; padding: .5rem .65rem; border: 1px solid var(--tf-line); border-radius: var(--tf-radius); background: var(--tf-surface); color: var(--tf-ink); font-size: 1rem; }
     .trip-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+    #trip-view-switch { margin-bottom: .75rem; }
+    #trip-itinerary-days section { margin: 1rem 0; overflow-wrap: anywhere; }
+    #trip-itinerary-days h3 { margin: .5rem 0; }
+    .itinerary-when, .itinerary-where { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5em; }
+    .itinerary-when:empty, .itinerary-where:empty, .itinerary-time:empty, .itinerary-place:empty { display: none; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <main>
     <p id="runtime" role="status">正在初始化原生桥…</p>
+
+    <nav class="trip-actions hidden" id="trip-view-switch" aria-label="旅行视图">
+      <button id="trip-show-ledger" class="tf-button" aria-controls="offline-trip-section" aria-pressed="true" type="button">旅行账本</button>
+      <button id="trip-show-itinerary" class="tf-button" aria-controls="trip-itinerary" aria-pressed="false" type="button">按天行程</button>
+    </nav>
+    <section id="trip-itinerary" class="tf-card trip-panel hidden" aria-label="按天行程">
+      <div class="trip-row">
+        <h1>按天行程</h1>
+        <button class="tf-button" id="trip-itinerary-refresh" type="button">读取桌面行程</button>
+      </div>
+      <p id="trip-itinerary-status" role="status"></p>
+      <p id="trip-itinerary-summary"></p>
+      <p class="trip-meta" id="trip-itinerary-coverage"></p>
+      <div id="trip-itinerary-days"></div>
+    </section>
 
     <section id="offline-trip-section" class="tf-card trip-panel" aria-label="旅行账本离线记账">
       <div id="trip-ledger-view">

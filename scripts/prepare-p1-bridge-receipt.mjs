@@ -92,6 +92,7 @@ transpileTs(path.join(root, "src/domain/ledger.ts"), path.join(www, "ledger-core
 transpileTs(path.join(bridgeSource, "web/bridge-command.ts"), path.join(www, "bridge-command.js"));
 transpileTs(path.join(bridgeSource, "web/foreground-sync.ts"), path.join(www, "foreground-sync.js"));
 transpileTs(path.join(bridgeSource, "web/expense-snapshot.ts"), path.join(www, "expense-snapshot.js"));
+transpileTs(path.join(bridgeSource, "web/itinerary-snapshot.ts"), path.join(www, "itinerary-snapshot.js"));
 transpileTs(path.join(bridgeSource, "web/bridge-app.ts"), path.join(www, "bridge-app.js"));
 
 const cli = path.join(output, "node_modules/@capacitor/cli/bin/capacitor");
@@ -106,6 +107,7 @@ for (const name of [
   "BridgeCreateLedgerStore.java",
   "OfflineTripLedgerStore.java",
   "ExpenseSnapshot.java",
+  "ItinerarySnapshot.java",
   "BridgeLockHolderProvider.java",
   "P1BridgeReceiptPlugin.java",
 ]) {

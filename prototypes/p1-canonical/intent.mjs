@@ -79,6 +79,12 @@ export function fingerprintFixtureValue(bytes) {
     value: fixtureValue(parseInput(bytes, "control")) });
 }
 
+// Host verification of the pinned read-only itinerary examples.
+export function fingerprintItineraryFixture(bytes) {
+  return artifact({ canonical_profile: CANONICAL_PROFILE.id, channel: "itinerary_snapshot",
+    intent: fixtureValue(parseInput(bytes, "control")) });
+}
+
 export function evaluate(entry) {
   const bytes = typeof entry.raw_json === "string" ? Buffer.from(entry.raw_json, "utf8") : Buffer.from(entry.raw_utf8_hex, "hex");
   try {
