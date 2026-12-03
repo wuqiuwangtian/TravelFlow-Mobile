@@ -49,6 +49,28 @@ async def edit(database, revision, entity, branch):
         await conn.close()
 
 
+async def rename_trip(database, travel, title):
+    conn = await handoff.create_connection(database)
+    try:
+        app = handoff.FastAPI()
+        app.state.store = handoff.SessionStore(conn)
+        app.include_router(handoff.routes_session.router)
+        async with handoff.AsyncClient(transport=handoff.ASGITransport(app=app), base_url="http://handoff.local") as client:
+            route = f"/api/sessions/{travel}"
+            before = await client.get(route)
+            before.raise_for_status()
+            changed = await client.patch(route, json={"title": title})
+            changed.raise_for_status()
+            after = await client.get(route)
+            after.raise_for_status()
+            assert before.json()["session"]["title"] != title
+            assert before.json()["versions"] == after.json()["versions"]
+            assert changed.json()["session"]["title"] == after.json()["session"]["title"] == title
+            return {"title": title}
+    finally:
+        await conn.close()
+
+
 def queue(database):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -65,6 +87,8 @@ if __name__ == "__main__":
     db = handoff._validate_handoff_database(Path(sys.argv[2]))
     if sys.argv[1] == "edit":
         result = asyncio.run(edit(db, *sys.argv[3:]))
+    elif sys.argv[1] == "rename-trip":
+        result = asyncio.run(rename_trip(db, *sys.argv[3:]))
     elif sys.argv[1] == "queue":
         result = queue(db)
     else:

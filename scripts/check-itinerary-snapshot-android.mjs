@@ -15,7 +15,7 @@ export async function checkItinerarySnapshot({ cdp, command, cold, airplane, sav
   const showLedger = () => go("trip-show-ledger");
   const days = () => cdp().evaluate(`[...document.querySelectorAll('#trip-itinerary-days [data-day]')].map(el => ({
     day: Number(el.dataset.day), date: el.querySelector('.itinerary-date')?.textContent,
-    activities: [...el.querySelectorAll('[data-activity-id]')].map(item => ({ id: item.dataset.activityId,
+    activities: [...el.querySelectorAll('[data-activity-id]')].map(item => ({ id: item.dataset.activityId, title: item.querySelector('.itinerary-title').textContent,
       time: item.querySelector('.itinerary-time')?.textContent ?? "", place: item.querySelector('.itinerary-place')?.textContent ?? "",
       offset: item.querySelector('.itinerary-offset')?.textContent ?? "" }))
   }))`);
@@ -97,30 +97,52 @@ export async function checkItinerarySnapshot({ cdp, command, cold, airplane, sav
   assert.match(view[1].activities[1].offset, /\+\s*1\s*天/);
   const coverage = await cdp().evaluate("document.getElementById('trip-itinerary-coverage').textContent");
   assert.match(coverage, /1/);
+  const summary = () => cdp().evaluate("document.getElementById('trip-itinerary-summary').textContent");
+  const beforeRename = bytes();
+  assert.notEqual(beforeRename, firstBytes);
+  const newTitle = latest.travel_title + " · 秋日重游";
+  const rename = await command("rename-trip", { travel: latest.travel_id, title: newTitle });
+  assert.equal(rename.title, newTitle);
+  await refresh();
+  await waitText("trip-itinerary-summary", newTitle);
+  const renamedSummary = await summary();
+  const renamed = (await ledger()).itinerarySnapshot;
+  assert.notEqual(renamed.snapshot_sha256, latest.snapshot_sha256);
+  assert.deepEqual(renamed, { ...latest, travel_title: newTitle, snapshot_sha256: renamed.snapshot_sha256 });
   const lastBytes = bytes();
-  assert.notEqual(lastBytes, firstBytes);
+  assert.notEqual(lastBytes, beforeRename);
+  await airplane(true);
+  await cold();
+  await trip();
+  await waitText("trip-itinerary-summary", newTitle);
+  assert.equal(bytes(), lastBytes);
+  assert.deepEqual(await days(), view);
+  await airplane(false);
   const branch = vectors.find(v => v.id === "IS01").expected.response;
   assert.notEqual(branch.snapshot.branch_id, latest.branch_id);
   writeFileSync(path.join(work, "wrong-branch.json"), JSON.stringify(branch));
   const errors = {};
-  for (const [mode, expected] of [["truncate", null], ["old", "itinerary_revision_conflict"], ["contract", "invalid_itinerary_snapshot"], ["branch", "itinerary_scope_mismatch"]]) {
+  for (const [mode, expected] of [["truncate", null], ["old", "itinerary_revision_conflict"], ["contract", "invalid_itinerary_snapshot"], ["branch", "itinerary_scope_mismatch"], ["activity", "itinerary_revision_conflict"]]) {
     writeFileSync(path.join(work, "itinerary-fault"), mode);
     await refresh();
     if (expected) await waitText("trip-itinerary-status", expected);
     else await state("error");
     errors[mode] = await cdp().evaluate("document.getElementById('trip-itinerary-status').textContent");
     assert.equal(bytes(), lastBytes);
+    assert.equal(await summary(), renamedSummary);
     assert.deepEqual(await days(), view);
   }
   await airplane(true);
   await cold();
   await trip();
   assert.deepEqual(await days(), view);
+  assert.equal(await summary(), renamedSummary);
   assert.equal(bytes(), lastBytes);
   assert.equal(raw(), wireBefore);
   rmSync(path.join(work, "itinerary-fault"));
   console.log(JSON.stringify({ desktop: ref, apkSha, route, originalRevision: base.revision_id,
-    originalDays: first.length, cachedRevision: latest.revision_id, snapshotSha256: latest.snapshot_sha256,
+    originalDays: first.length, renamedFrom: latest.travel_title, renamedTo: renamed.travel_title, cachedRevision: renamed.revision_id,
+    revisionSeq: renamed.revision_seq, beforeRenameSha256: latest.snapshot_sha256, snapshotSha256: renamed.snapshot_sha256,
     sourceDayOrder: view.map(d => d.day), activities: view[1].activities, coverage, errors,
     coldCacheHexTextSha256: lastBytes, expenseCount: desktop.expenseCount, paidCents: desktop.paidCents, pending: paid.outboxCount }));
 }

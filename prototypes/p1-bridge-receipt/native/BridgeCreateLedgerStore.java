@@ -172,7 +172,7 @@ final class BridgeCreateLedgerStore {
         return null;
     }
 
-    private static boolean jsonValuesEqual(Object left, Object right) throws Exception {
+    static boolean jsonValuesEqual(Object left, Object right) throws Exception {
         boolean leftNull = left == null || left == JSONObject.NULL;
         boolean rightNull = right == null || right == JSONObject.NULL;
         if (leftNull || rightNull) {

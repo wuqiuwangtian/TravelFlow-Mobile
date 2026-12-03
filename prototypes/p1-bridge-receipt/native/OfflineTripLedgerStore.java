@@ -1215,8 +1215,19 @@ final class OfflineTripLedgerStore {
                 try (Cursor old = db.rawQuery("SELECT revision_seq,revision_id,snapshot_sha256 FROM itinerary_snapshot WHERE id=1", null)) {
                     if (old.moveToFirst()) {
                         if (digest.equals(old.getString(2))) return false;
-                        if (seq <= old.getLong(0) || revision.equals(old.getString(1)))
+                        long savedSeq = old.getLong(0);
+                        boolean sameRevision = revision.equals(old.getString(1));
+                        if (seq == savedSeq && sameRevision) {
+                            // Travel titles are session metadata. All versioned fields, including
+                            // branch metadata and the ordering of days and activities, must match.
+                            JSONObject renamed = readCachedBody(db, "itinerary_snapshot");
+                            renamed.put("travel_title", snapshot.getString("travel_title"));
+                            renamed.put("snapshot_sha256", digest);
+                            if (!BridgeCreateLedgerStore.jsonValuesEqual(renamed, snapshot))
+                                throw new IllegalArgumentException("itinerary_revision_conflict");
+                        } else if (seq <= savedSeq || sameRevision) {
                             throw new IllegalArgumentException("itinerary_revision_conflict");
+                        }
                     }
                 }
                 db.execSQL("INSERT OR REPLACE INTO itinerary_snapshot(id,revision_id,revision_seq,snapshot_sha256,body) "

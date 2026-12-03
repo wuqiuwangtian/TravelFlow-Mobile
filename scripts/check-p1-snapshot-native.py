@@ -52,6 +52,20 @@ def cases():
         fixtures[key] = reply
     itinerary = ROOT / "vendor/contracts/itinerary-day-snapshot-candidate/normative-vectors.json"
     fixtures["itinerary"] = [s["expected"]["response"] for s in json.loads(itinerary.read_text())["scenarios"]]
+    # Same revision as IS02, with independently valid wire digests. Only the
+    # session title is unversioned. The branch title and array order are not.
+    for case in ("renamed", "branchRenamed", "activitiesReordered"):
+        reply = deepcopy(fixtures["itinerary"][1])
+        body = reply["snapshot"]
+        body["travel_title"] = "冬日北京"
+        if case == "branchRenamed":
+            body["branch_title"] += "改名"
+        if case == "activitiesReordered":
+            activities = next(day["activities"] for day in body["days"] if len(day["activities"]) >= 2)
+            activities.reverse()
+        del body["snapshot_sha256"]
+        body["snapshot_sha256"] = hashlib.sha256(wrap("itinerary_snapshot", body).encode()).hexdigest()
+        fixtures[case] = reply
     return fixtures
 
 

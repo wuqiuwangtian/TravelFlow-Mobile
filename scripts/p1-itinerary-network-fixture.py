@@ -35,6 +35,17 @@ if "desktop.lan_pairing" in sys.orig_argv and "serve" in sys.orig_argv:
                         payload = json.loads(first.read_text(encoding="utf-8"))
                     if mode == "contract":
                         payload = {**payload, "contract_version": "0.1.0-candidate.0"}
+                    if mode == "activity":
+                        from app.services.itinerary_snapshot import _compute_snapshot_sha256
+
+                        body = json.loads(json.dumps(payload["snapshot"]))
+                        old_digest = body.pop("snapshot_sha256")
+                        row = next(a for day in body["days"] for a in day["activities"])
+                        row["title"] += "（异常改动）"
+                        body["travel_title"] += "（异常名称）"
+                        body["snapshot_sha256"] = _compute_snapshot_sha256(body)
+                        assert old_digest != body["snapshot_sha256"]
+                        payload = {**payload, "snapshot": body}
                     if mode == "branch":
                         payload = json.loads((work / "wrong-branch.json").read_text(encoding="utf-8"))
                 return send(handler, status, payload)

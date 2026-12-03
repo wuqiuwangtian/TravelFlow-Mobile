@@ -64,6 +64,22 @@ public final class SnapshotStoreCheck {
                 throw new AssertionError("Accepted rejected itinerary " + i);
             }
         }
+        File itineraryDir = new File(args[0], "itinerary-1"); // IS02
+        JSONObject renamed = cases.getJSONObject("renamed");
+        check(OfflineTripLedgerStore.importItinerarySnapshot(itineraryDir, renamed.toString()), "title updated");
+        check(!OfflineTripLedgerStore.importItinerarySnapshot(itineraryDir, renamed.toString()), "title replay");
+        String afterRename = sql(itineraryDir, "SELECT hex(body) FROM itinerary_snapshot WHERE id=1");
+        for (String conflict : new String[]{"branchRenamed", "activitiesReordered"}) {
+            try {
+                OfflineTripLedgerStore.importItinerarySnapshot(itineraryDir, cases.getJSONObject(conflict).toString());
+                throw new AssertionError("Accepted same-version " + conflict);
+            } catch (IllegalArgumentException expected) {
+                check("itinerary_revision_conflict".equals(expected.getMessage()), "wrong rejection for " + conflict);
+            }
+            check(afterRename.equals(sql(itineraryDir, "SELECT hex(body) FROM itinerary_snapshot WHERE id=1")),
+                    "renamed cache overwritten by " + conflict);
+        }
+        System.out.println("Same-version rename, replay, branch title and activity order checks passed");
         System.out.println("Day itinerary vectors IS01–06 adopted and reopened; IS07 rejected");
 
         JSONObject trip = cases.getJSONObject("trip");

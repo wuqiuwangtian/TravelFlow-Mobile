@@ -749,3 +749,5 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
   --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
   --apk "$project/android/app/build/outputs/apk/debug/app-debug.apk" --itinerary
 ```
+
+同版本旅行改名复用上述 `--itinerary` 命令。原生检查另覆盖改名回放、同版本变更分支名称和调整活动顺序，拒绝时核对 SQLite 快照正文的原始字节。

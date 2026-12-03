@@ -132,6 +132,11 @@ class ManagerPage:
             card.locator(f'[data-action="{selector}"]').click()
             expect(card).to_contain_text("行程可读" if allow else "行程关闭")
             return self.status()
+        if action == "rename-trip":
+            database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+            return json.loads(subprocess.check_output([sys.executable, "-X", "utf8",
+                str(Path(__file__).with_name("p1-roundtrip-desktop.py")), action, str(database),
+                request["travel"], request["title"]]))
         if action == "itinerary-days-fixture":
             # A fresh revision in this test manager's disposable copy. The phone has never read it.
             database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
