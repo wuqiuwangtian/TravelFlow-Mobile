@@ -1,4 +1,4 @@
-import { fingerprintItineraryFixture } from "../prototypes/p1-canonical/intent.mjs";
+import { fingerprintReadOnlyFixture } from "../prototypes/p1-canonical/intent.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
@@ -76,10 +76,16 @@ verifyExpenseSnapshot("expense-patch-candidate.2", "99168dc8137e38e7c654b7571f83
 verifyExpenseSnapshot("expense-snapshot-candidate", "f2a7925ed6fa71af220797f559714454f90311cdb33c64d22cb1d49f492deb4e");
 
 // Day itinerary candidate at desktop b25f00ebf3fa868ba59ebf210d04f8731521fe1c.
-const itinerary = verifyExpenseSnapshot("itinerary-day-snapshot-candidate", "66c4aa5e95493d96453411de0ae25812027371a55fdb4c6990269e69f1eb3c59");
-const examples = itinerary.json("canonical-digests.json").cases;
-for (const example of examples) {
-  const actual = fingerprintItineraryFixture(Buffer.from(example.raw_json));
-  for (const key of ["canonical_json", "canonical_utf8_hex", "sha256"]) assert.equal(actual[key], example[key], example.id);
+function verifyReadOnlyCandidate(directory, digest, channel) {
+  const candidate = verifyExpenseSnapshot(directory, digest);
+  const examples = candidate.json("canonical-digests.json").cases;
+  for (const example of examples) {
+    assert.equal(example.channel, channel);
+    const actual = fingerprintReadOnlyFixture(Buffer.from(example.raw_json), channel);
+    for (const key of ["canonical_json", "canonical_utf8_hex", "sha256"]) assert.equal(actual[key], example[key], example.id);
+  }
+  console.log(`Verified ${directory} manifest and ${examples.length} canonical digests.`);
 }
-console.log(`Verified day itinerary manifest and ${examples.length} canonical digests.`);
+verifyReadOnlyCandidate("itinerary-day-snapshot-candidate", "66c4aa5e95493d96453411de0ae25812027371a55fdb4c6990269e69f1eb3c59", "itinerary_snapshot");
+// Desktop ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4.
+verifyReadOnlyCandidate("exchange-scope-candidate", "c75de7d848dfa217ea66806fda2f2f5074e7fc419b59d32493311aecb1b119e2", "exchange_scope");

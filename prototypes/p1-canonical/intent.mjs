@@ -79,9 +79,10 @@ export function fingerprintFixtureValue(bytes) {
     value: fixtureValue(parseInput(bytes, "control")) });
 }
 
-// Host verification of the pinned read-only itinerary examples.
-export function fingerprintItineraryFixture(bytes) {
-  return artifact({ canonical_profile: CANONICAL_PROFILE.id, channel: "itinerary_snapshot",
+// Verify pinned examples from the read-only exchange contracts.
+export function fingerprintReadOnlyFixture(bytes, channel) {
+  require(["itinerary_snapshot", "exchange_scope"].includes(channel), "canonical_channel");
+  return artifact({ canonical_profile: CANONICAL_PROFILE.id, channel,
     intent: fixtureValue(parseInput(bytes, "control")) });
 }
 

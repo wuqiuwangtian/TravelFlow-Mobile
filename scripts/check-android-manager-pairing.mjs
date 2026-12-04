@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSy
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { checkManagerScope } from "./check-manager-scope.mjs";
 import { checkItinerarySnapshot } from "./check-itinerary-snapshot-android.mjs";
 import { checkExpenseSnapshot } from "./check-expense-snapshot-android.mjs";
 import { createInterface } from "node:readline";
@@ -17,7 +18,7 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" } } });
 const { serial, bind } = values;
 assert.equal(serial, "emulator-5580");
 assertIsolatedAvd(serial);
@@ -25,8 +26,8 @@ const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
 const snapshot = values.snapshot || values["snapshot-upgrade"];
-assert.ok([snapshot, values.itinerary, values.repair].filter(Boolean).length <= 1);
-const ref = values.itinerary ? "b25f00ebf3fa868ba59ebf210d04f8731521fe1c" : snapshot ? "bd3749e2f4a4ddcca867d6631a086afd74f40d73" : "87c719271251beee6fd2c462a06062ca9267d4ce";
+assert.ok([snapshot, values.itinerary, values.repair, values.scope].filter(Boolean).length <= 1);
+const ref = "ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
 const native = file => capture("wslpath", ["-w", file]);
@@ -43,7 +44,7 @@ async function command(action, fields = {}) {
   const response = await replies.next();
   if (response.done) { driverFailed = true; throw Error("Windows browser driver exited during " + action); }
   const reply = JSON.parse(response.value);
-  if (!reply.ok) { driverFailed = true; throw Error(action + ": " + reply.error); }
+  if (!reply.ok) { driverFailed = true; throw Error(action + ": " + reply.error + " " + (reply.pageError ?? "")); }
   return reply;
 }
 const cdp = () => session.cdp;
@@ -133,10 +134,10 @@ async function run() {
 
   const environment = { ...process.env };
   const dropMarker = path.join(work, "drop-claim-once");
-  if (values.repair || snapshot || values.itinerary) {
+  if (values.repair || snapshot || values.itinerary || values.scope) {
     const hooks = path.join(work, "observer");
     mkdirSync(hooks);
-    const fixture = values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
+    const fixture = values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
     copyFileSync(path.join("scripts", fixture), path.join(hooks, "sitecustomize.py"));
     environment.WSLENV = [environment.WSLENV, "PYTHONPATH/w", "TRAVELFLOW_TEST_CLAIM_DROP/w"].filter(Boolean).join(":");
     environment.PYTHONPATH = native(hooks);
@@ -177,6 +178,10 @@ async function run() {
   assert.notEqual(source, pending.deviceId);
   assert.equal(opened.expenseCount, 0);
 
+  if (values.scope) {
+    await checkManagerScope({ cdp, command, cold, airplane, save, sql, ledger, waitText, source, initial, work, ref, apkSha, trip, deviceId: pending.deviceId });
+    return;
+  }
   if (values.itinerary) {
     await checkItinerarySnapshot({ cdp, command, cold, airplane, save, sql, ledger, waitText, source, initial, work, ref, apkSha });
     return;

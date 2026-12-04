@@ -107,6 +107,7 @@ for (const name of [
   "BridgeCreateLedgerStore.java",
   "OfflineTripLedgerStore.java",
   "ExpenseSnapshot.java",
+  "ExchangeScope.java",
   "ItinerarySnapshot.java",
   "BridgeLockHolderProvider.java",
   "P1BridgeReceiptPlugin.java",

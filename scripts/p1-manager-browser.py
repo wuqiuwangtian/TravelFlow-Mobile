@@ -46,17 +46,18 @@ class ManagerPage:
         match = re.search(r"(\d+) 笔消费.*?（(\d+) 分） · 分支头 (\S+)", ledger)
         if not endpoint.port or not match:
             raise ValueError("Expected live manager endpoint and ledger summary")
-        devices, grants = [], []
+        devices, grants, scopes = [], [], []
         for card in self.page.locator("#sync-devices-list [data-device-id]").all():
             ident = card.get_attribute("data-device-id")
             label = card.inner_text()
             devices.append({"device_id": ident, "status": "revoked" if "已撤销" in label else "active"})
-            grant = re.search(r"已授权业务来源 ID（source_device_id）：(\S+)", label)
+            grant = re.search(r"当前已授权目标：[^\n]*? · 业务来源 ID：(\S+) · 旅行 (\S+) · 分支 (\S+) · 数据集 (\S+)", label)
             if grant:
+                scopes.append(dict(device=ident, travel=grant[2], branch=grant[3], dataset=grant[4]))
                 grants.append({"device_id": ident, "source_device_id": grant[1]})
         return dict(running=True, host=endpoint.hostname, port=endpoint.port,
                     pin=self.page.locator("#sync-cert").inner_text(), expenseCount=int(match[1]),
-                    paidCents=int(match[2]), head=match[3], devices=devices, grants=grants, pid=self.pid)
+                    paidCents=int(match[2]), head=match[3], devices=devices, grants=grants, grantScopes=scopes, pid=self.pid)
 
     def run(self, request):
         action = request["action"]
@@ -107,8 +108,34 @@ class ManagerPage:
                 expect(field).to_have_value("")
             field.fill(request["source"])
             card.locator('[data-action="sync-authorize"]').click()
-            expect(card).to_contain_text("已授权业务来源 ID")
+            expect(card).to_contain_text("当前已授权目标：")
             return self.status()
+        if action == "seed-second-trip":
+            db = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+            data = subprocess.check_output([sys.executable, "-X", "utf8", "backend/scripts/exchange_trip_handoff.py",
+                                            "add-second-fictional-trip", "--database", str(db)])
+            return json.loads(data)["second_trip"]
+        if action == "select-target":
+            page.locator("#sync-trip-select").select_option(request["travel"])
+            page.locator("#sync-branch-select").select_option(request["branch"])
+            page.locator("#sync-apply-target").click()
+            expect(card.locator("[data-authorize-target]")).to_have_attribute("data-authorize-target", request["travel"] + ":" + request["branch"])
+            return self.status()
+        if action in ("rebind", "update-current"):
+            if action == "rebind":
+                expect(card.locator("[data-target-mismatch-warn]")).to_be_visible()
+            card.locator("[data-source-input]").fill(request["source"])
+            card.locator("[data-snapshot-checkbox]").set_checked(request.get("snapshots", False))
+            card.locator("[data-itinerary-checkbox]").set_checked(request.get("snapshots", False))
+            card.locator('[data-action="sync-authorize"]').click()
+            expect(card).to_contain_text(" · 旅行 " + request["travel"] + " · 分支 " + request["branch"])
+            return self.status()
+        if action == "scope-permissions":
+            from desktop.lan_pairing import _control_call
+            code, result = _control_call(self.folder / "lan-sync" / "pairing-state", "POST",
+                                          "/control/devices/bind-exchange", request["grant"])
+            assert code == 200 and result["ok"]
+            return {}
         if action == "partial-snapshot-fixture":
             # Only this newly created manager's disposable trip copy, after the complete scenario.
             database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
@@ -132,11 +159,11 @@ class ManagerPage:
             card.locator(f'[data-action="{selector}"]').click()
             expect(card).to_contain_text("行程可读" if allow else "行程关闭")
             return self.status()
-        if action == "rename-trip":
+        if action in ("rename-trip", "archive-trip"):
             database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
             return json.loads(subprocess.check_output([sys.executable, "-X", "utf8",
                 str(Path(__file__).with_name("p1-roundtrip-desktop.py")), action, str(database),
-                request["travel"], request["title"]]))
+                request["travel"], request.get("title", "true")]))
         if action == "itinerary-days-fixture":
             # A fresh revision in this test manager's disposable copy. The phone has never read it.
             database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
@@ -180,7 +207,10 @@ def main():
                     # Browser diagnostics can include a credential-bearing console launch URL.
                     response = dict(ok=False, error=f"{request['action']}: {type(error).__name__}")
                     if manager.record and manager.page.locator("#error").count():
-                        response["pageError"] = manager.page.locator("#error").text_content()
+                        # Only the status and error labels; never print pairing material, request headers or the launch URL.
+                        safe = " ".join(manager.page.locator(selector).text_content() or "" for selector in ("#sync-state", "#error", "#operation"))
+                        safe = re.sub(r"(?i)(https?://\S+|[a-z0-9_=-]{30,})", "[redacted]", safe)
+                        response["pageError"] = safe[:1600]
                 print(json.dumps(response), flush=True)
                 if request["action"] == "close" or not response["ok"]:
                     break

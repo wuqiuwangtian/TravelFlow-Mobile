@@ -49,7 +49,7 @@ async def edit(database, revision, entity, branch):
         await conn.close()
 
 
-async def rename_trip(database, travel, title):
+async def update_trip(database, travel, field, value):
     conn = await handoff.create_connection(database)
     try:
         app = handoff.FastAPI()
@@ -59,14 +59,14 @@ async def rename_trip(database, travel, title):
             route = f"/api/sessions/{travel}"
             before = await client.get(route)
             before.raise_for_status()
-            changed = await client.patch(route, json={"title": title})
+            changed = await client.patch(route, json={field: value})
             changed.raise_for_status()
             after = await client.get(route)
             after.raise_for_status()
-            assert before.json()["session"]["title"] != title
+            assert before.json()["session"][field] != value
             assert before.json()["versions"] == after.json()["versions"]
-            assert changed.json()["session"]["title"] == after.json()["session"]["title"] == title
-            return {"title": title}
+            assert changed.json()["session"][field] == after.json()["session"][field] == value
+            return {field: value}
     finally:
         await conn.close()
 
@@ -88,7 +88,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "edit":
         result = asyncio.run(edit(db, *sys.argv[3:]))
     elif sys.argv[1] == "rename-trip":
-        result = asyncio.run(rename_trip(db, *sys.argv[3:]))
+        result = asyncio.run(update_trip(db, sys.argv[3], "title", sys.argv[4]))
+    elif sys.argv[1] == "archive-trip":
+        result = asyncio.run(update_trip(db, sys.argv[3], "archived", True))
     elif sys.argv[1] == "queue":
         result = queue(db)
     else:

@@ -66,6 +66,25 @@ def cases():
         del body["snapshot_sha256"]
         body["snapshot_sha256"] = hashlib.sha256(wrap("itinerary_snapshot", body).encode()).hexdigest()
         fixtures[case] = reply
+    scope_dir = ROOT / "vendor/contracts/exchange-scope-candidate"
+    scopes = [s["expected"]["response"] for s in json.loads((scope_dir / "normative-vectors.json").read_text())["scenarios"]]
+    fixtures["scopes"] = scopes
+    # Keep raw key order from each canonical vector, including the reordered grant.
+    scope_raw = []
+    for vector in json.loads((scope_dir / "canonical-digests.json").read_text())["cases"]:
+        body = json.loads(vector["raw_json"])
+        body["scope_sha256"] = vector["sha256"]
+        scope_raw.append(json.dumps(dict(scopes[0], scope=body), ensure_ascii=False))
+    fixtures["scopeRaw"] = scope_raw
+    invalid = []
+    for flag in scopes[0]["scope"]["permissions"]:
+        reply = deepcopy(scopes[0])
+        body = reply["scope"]
+        body["permissions"][flag] = 1
+        del body["scope_sha256"]
+        body["scope_sha256"] = hashlib.sha256(wrap("exchange_scope", body).encode()).hexdigest()
+        invalid.append(reply)
+    fixtures["invalidScopeFlags"] = invalid
     return fixtures
 
 

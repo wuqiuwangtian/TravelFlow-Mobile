@@ -47,6 +47,8 @@ public class DesktopPairingPlugin extends Plugin {
     private volatile boolean inForeground = true;
     private JSONObject pending;
     private JSONObject lastPatchQuery;
+    // Per native call, used only for display. Every business request obtains its own fresh scope.
+    private JSObject scopeReport;
     private final SecureRandom random = new SecureRandom();
 
     private static String hex(byte[] bytes) {
@@ -59,6 +61,10 @@ public class DesktopPairingPlugin extends Plugin {
     private static class Failure extends Exception {
         final String code;
         Failure(String code) { super(code); this.code = code; }
+    }
+
+    private static class ScopeFailure extends Failure {
+        ScopeFailure(String code) { super(code); }
     }
 
     private static JSONObject request(JSONObject peer, String route, JSONObject body, boolean authenticated) throws Exception {
@@ -189,11 +195,9 @@ public class DesktopPairingPlugin extends Plugin {
     }
     private JSONObject saved() throws Exception {
         byte[] data = OfflineTripLedgerStore.managerCredential(ledgerDir());
-        if (data == null) {
-            try { data = file().readFully(); }
-            catch (java.io.FileNotFoundException e) { throw new Failure("not_paired"); }
-        }
-        return decrypt(data);
+        if (data != null) return decrypt(data).put("manager", true);
+        try { return decrypt(file().readFully()); }
+        catch (java.io.FileNotFoundException e) { throw new Failure("not_paired"); }
     }
     private JSONObject decrypt(byte[] data) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -204,6 +208,7 @@ public class DesktopPairingPlugin extends Plugin {
     private interface Action { JSObject run() throws Exception; }
     private void execute(PluginCall call, Action action) {
         worker.execute(() -> {
+            scopeReport = null;
             try { call.resolve(action.run()); }
             catch (Exception e) {
                 String code = e instanceof Failure ? ((Failure)e).code : "pairing_failed";
@@ -385,8 +390,7 @@ public class DesktopPairingPlugin extends Plugin {
                 // This endpoint identifies the fixture's travel and branch; its head is static. The
                 // current baseline comes from the reviewed manager bundle, including on re-pair.
                 if (!Boolean.TRUE.equals(remote.opt("fictional_only")) || !trip.getString("travel_id").equals(remote.opt("travel_id"))
-                        || !trip.getString("branch_id").equals(remote.opt("main_branch_id"))
-                        || !trip.getString("title").equals(remote.opt("title"))) throw new Failure("trip_scope_conflict");
+                        || !trip.getString("branch_id").equals(remote.opt("main_branch_id"))) throw new Failure("trip_scope_conflict");
                 peer.put("manager", true);
                 OfflineTripLedgerStore.bindManager(ledgerDir(), trip,
                         OfflineTripLedgerStore.businessSource(getContext()), encrypt(peer));
@@ -406,8 +410,61 @@ public class DesktopPairingPlugin extends Plugin {
             return result;
         });
     }
-    private JSObject exchangeExpense(JSONObject peer, File dir, String op, boolean lookup) throws Exception {
-        byte[] payload = OfflineTripLedgerStore.deliveryBytes(dir, op, lookup);
+    private void requireScope(JSONObject peer, String permission) throws ScopeFailure {
+        // The historical seed-only harness uses the older exchange contract. The manager flag is
+        // inside the saved encrypted credential; callers cannot turn this check off on a binding.
+        if (!peer.optBoolean("manager")) return;
+        scopeReport = new JSObject();
+        String code;
+        try {
+            String raw = requestText(peer, "/exchange/scope", null, true, 32768);
+            JSONObject scope = ExchangeScope.parse(raw, peer.getString("device"));
+            scopeReport.put("travelTitle", scope.getString("travel_title"));
+            scopeReport.put("branchTitle", scope.getString("branch_title"));
+            if (!OfflineTripLedgerStore.matchesExchangeScope(ledgerDir(), scope)) {
+                throw new ScopeFailure("exchange_scope_mismatch");
+            }
+            JSONObject permissions = scope.getJSONObject("permissions");
+            scopeReport.put("permissions", permissions);
+            scopeReport.put("state", "checked");
+            if (permission == null || permissions.getBoolean(permission)) return;
+            throw new ScopeFailure("scope_permission_" + permission);
+        } catch (ScopeFailure failure) {
+            code = failure.code;
+        } catch (IllegalArgumentException invalid) {
+            code = "scope_device_mismatch".equals(invalid.getMessage()) ? "scope_device_mismatch" : "invalid_exchange_scope";
+        } catch (Exception e) {
+            code = syncError(e);
+        }
+        if (!scopeReport.has("state")) {
+            String state = code.endsWith("_mismatch") ? "mismatch"
+                    : code.equals("HTTP_403_device_revoked") ? "revoked"
+                    : code.equals("HTTP_401_unauthorized") || code.equals("HTTP_403_exchange_not_authorized") ? "unpaired"
+                    : code.equals("HTTP_404_target_not_found") || code.equals("HTTP_409_target_unavailable")
+                            || code.equals("HTTP_503_exchange_not_enabled") ? "unavailable" : "error";
+            scopeReport.put("state", state);
+        }
+        scopeReport.put("reason", code);
+        throw new ScopeFailure(code);
+    }
+
+    @PluginMethod public void checkExchangeScope(PluginCall call) {
+        execute(call, () -> {
+            if (!inForeground || readClaim() != null) return syncResult("retry", "claim_pending", false);
+            JSONObject peer = saved();
+            if (!peer.optBoolean("manager")) throw new Failure("manager_binding_required");
+            try { requireScope(peer, null); }
+            catch (ScopeFailure e) { return syncResult("retry", e.code, false); }
+            return syncResult("idle", null, false);
+        });
+    }
+
+    private JSObject exchangeExpense(JSONObject peer, File dir, String op, boolean lookup, boolean firstSendOnly) throws Exception {
+        String permission = lookup ? "can_lookup_receipt" : "can_write";
+        requireScope(peer, permission);
+        byte[] payload = firstSendOnly ? OfflineTripLedgerStore.firstDeliveryBytes(dir, op)
+                : OfflineTripLedgerStore.deliveryBytes(dir, op, lookup);
+        if (firstSendOnly && payload == null) throw new ScopeFailure("scope_lookup_required");
         if (payload == null) throw new Failure("wire_not_ready");
         JSONObject reply;
         try {
@@ -423,6 +480,7 @@ public class DesktopPairingPlugin extends Plugin {
                 && reply.has("receipt") && reply.isNull("receipt")) {
             throw new Failure("receipt_not_found");
         }
+        requireScope(peer, permission);
         if (!OfflineTripLedgerStore.confirmDelivery(dir, op, reply).getBoolean("accepted"))
             throw new Failure("receipt_mismatch");
         JSObject result = new JSObject();
@@ -431,9 +489,26 @@ public class DesktopPairingPlugin extends Plugin {
         return result;
     }
 
+    private JSObject deliverPending(JSONObject peer, File dir, String op) throws Exception {
+        boolean firstSendOnly = false;
+        try {
+            return exchangeExpense(peer, dir, op, true, false);
+        } catch (Failure e) {
+            if (e.code.equals("scope_permission_can_lookup_receipt")) firstSendOnly = true;
+            else if (!e.code.equals("receipt_not_found")) throw e;
+        }
+        if (!inForeground) throw new Failure("delivery_unconfirmed");
+        return exchangeExpense(peer, dir, op, false, firstSendOnly);
+    }
+
     @PluginMethod public void exchangeExpense(PluginCall call) {
-        execute(call, () -> exchangeExpense(saved(), OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir()),
-                call.getString("operationId", ""), call.getBoolean("lookup", false)));
+        execute(call, () -> {
+            JSONObject peer = saved();
+            String op = call.getString("operationId", "");
+            boolean lookup = call.getBoolean("lookup", false);
+            if (!lookup && peer.optBoolean("manager")) return deliverPending(peer, ledgerDir(), op);
+            return exchangeExpense(peer, ledgerDir(), op, lookup, false);
+        });
     }
 
     @PluginMethod public void pullPatch(PluginCall call) {
@@ -441,6 +516,7 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private JSObject pullPatch(JSONObject peer) throws Exception {
+        requireScope(peer, "can_write");
         org.json.JSONArray items = request(peer, "/exchange/expense-patch/pull", new JSONObject(), true)
                 .getJSONArray("items");
         JSObject result = new JSObject();
@@ -451,6 +527,7 @@ public class DesktopPairingPlugin extends Plugin {
         JSONObject item = items.getJSONObject(0);
         String raw = item.getString("raw_command_json");
         File dir = OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir());
+        requireScope(peer, "can_write");
         JSObject applied = OfflineTripLedgerStore.receiveDesktopCommand(dir, raw, item);
         if (!applied.getBoolean("ok")) throw new Failure(applied.getString("error"));
         JSONObject receipt = applied.getJSONObject("receipt");
@@ -472,6 +549,7 @@ public class DesktopPairingPlugin extends Plugin {
         JSONObject lookup = OfflineTripLedgerStore.receiveDesktopCommand(dir, lastPatchQuery.toString());
         JSONObject receipt = lookup.optJSONObject("receipt");
         if (receipt == null) throw new Failure("receipt_not_found");
+        requireScope(peer, "can_write");
         JSONObject reply = request(peer, "/exchange/expense-patch/confirm", lookup, true);
         if (!reply.getBoolean("confirmed") || !receipt.getString("result_revision_id")
                 .equals(reply.getJSONObject("record").getString("confirmed_mobile_revision_id")))
@@ -491,9 +569,10 @@ public class DesktopPairingPlugin extends Plugin {
         inForeground = true;
     }
 
-    private static JSObject syncResult(String state, String reason, boolean changed) {
+    private JSObject syncResult(String state, String reason, boolean changed) {
         JSObject result = new JSObject();
         result.put("state", state);
+        if (scopeReport != null) result.put("scopeCheck", scopeReport);
         result.put("changed", changed);
         if (reason != null) result.put("reason", reason);
         return result;
@@ -502,14 +581,14 @@ public class DesktopPairingPlugin extends Plugin {
     private interface ImportSnapshot { boolean apply(File dir, String raw) throws Exception; }
 
     @PluginMethod public void refreshExpenseSnapshot(PluginCall call) {
-        refreshSnapshot(call, "/exchange/expense-snapshot", OfflineTripLedgerStore::importSnapshot);
+        refreshSnapshot(call, "/exchange/expense-snapshot", "can_read_expense_snapshot", OfflineTripLedgerStore::importSnapshot);
     }
 
     @PluginMethod public void refreshItinerarySnapshot(PluginCall call) {
-        refreshSnapshot(call, "/exchange/itinerary-snapshot", OfflineTripLedgerStore::importItinerarySnapshot);
+        refreshSnapshot(call, "/exchange/itinerary-snapshot", "can_read_itinerary_snapshot", OfflineTripLedgerStore::importItinerarySnapshot);
     }
 
-    private void refreshSnapshot(PluginCall call, String route, ImportSnapshot adopt) {
+    private void refreshSnapshot(PluginCall call, String route, String permission, ImportSnapshot adopt) {
         execute(call, () -> {
             if (!inForeground || readClaim() != null) return syncResult("idle", null, false);
             try {
@@ -518,11 +597,14 @@ public class DesktopPairingPlugin extends Plugin {
                 String halt = peer.optString("syncStop");
                 if (halt.equals("HTTP_403_device_revoked") || halt.equals("HTTP_401_unauthorized"))
                     return syncResult("blocked", halt, false);
+                requireScope(peer, permission);
                 String raw = requestText(peer, route, null, true, 4 * 1024 * 1024);
+                requireScope(peer, permission);
                 boolean changed = adopt.apply(ledgerDir(), raw);
                 return syncResult("synced", null, changed);
             } catch (Exception e) {
                 String code = syncError(e);
+                if (code.equals("scope_permission_" + permission)) return syncResult("idle", code, false);
                 if (code.equals("not_paired")) return syncResult("unpaired", code, false);
                 if (code.equals("HTTP_403_unauthorized") || code.equals("HTTP_403_exchange_not_authorized"))
                     return syncResult("idle", code, false);
@@ -547,21 +629,15 @@ public class DesktopPairingPlugin extends Plugin {
                 if (e.code.equals("not_paired")) return syncResult("unpaired", null, false);
                 throw e;
             }
-            if (peer.has("syncStop")) return syncResult("blocked", peer.getString("syncStop"), false);
+            if (peer.has("syncStop") && !(peer.optBoolean("manager") && isMutableGrantError(peer.getString("syncStop"))))
+                return syncResult("blocked", peer.getString("syncStop"), false);
             File dir = OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir());
             if (!new File(dir, "store.db").isFile()) return syncResult("idle", null, false);
             boolean changed = false;
             try {
                 String op = OfflineTripLedgerStore.firstPendingOperation(dir);
                 if (op != null) {
-                    // A pending row might already be committed remotely, including after a crash or manual send.
-                    try {
-                        exchangeExpense(peer, dir, op, true);
-                    } catch (Failure e) {
-                        if (!e.code.equals("receipt_not_found")) throw e;
-                        if (!inForeground) return syncResult("idle", null, false);
-                        exchangeExpense(peer, dir, op, false);
-                    }
+                    deliverPending(peer, dir, op);
                     changed = true;
                 }
                 if (inForeground && pullPatch(peer).getBoolean("available")) {
@@ -572,6 +648,9 @@ public class DesktopPairingPlugin extends Plugin {
                 return syncResult(changed ? "synced" : "idle", null, changed);
             } catch (Exception e) {
                 String code = syncError(e);
+                if (peer.optBoolean("manager") && (e instanceof ScopeFailure || isMutableGrantError(code))
+                        && !code.equals("HTTP_401_unauthorized") && !code.equals("HTTP_403_device_revoked"))
+                    return syncResult("retry", code, changed);
                 if ("HTTP_403_exchange_not_authorized".equals(code) && !peer.optBoolean("exchangeGranted"))
                     return syncResult("unpaired", code, changed);
                 if ("delivery_unconfirmed".equals(code) || "storage_busy".equals(code)
@@ -582,6 +661,11 @@ public class DesktopPairingPlugin extends Plugin {
                 return syncResult("blocked", code, changed);
             }
         });
+    }
+
+    private static boolean isMutableGrantError(String code) {
+        return code.equals("HTTP_403_exchange_not_authorized") || code.equals("HTTP_403_unauthorized")
+                || code.equals("HTTP_404_target_not_found") || code.equals("HTTP_409_target_unavailable");
     }
 
     private static String syncError(Exception e) {

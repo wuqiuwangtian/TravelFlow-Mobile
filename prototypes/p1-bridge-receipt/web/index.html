@@ -38,6 +38,12 @@
   <main>
     <p id="runtime" role="status">正在初始化原生桥…</p>
 
+    <section id="trip-scope" class="tf-card trip-panel hidden" aria-label="桌面授权范围">
+      <div class="trip-row"><h2>桌面授权</h2>
+        <button id="trip-scope-refresh" class="tf-button" type="button">重新核对授权</button>
+      </div>
+      <p id="trip-scope-status" role="status">等待联网核对桌面授权</p>
+    </section>
     <nav class="trip-actions hidden" id="trip-view-switch" aria-label="旅行视图">
       <button id="trip-show-ledger" class="tf-button" aria-controls="offline-trip-section" aria-pressed="true" type="button">旅行账本</button>
       <button id="trip-show-itinerary" class="tf-button" aria-controls="trip-itinerary" aria-pressed="false" type="button">按天行程</button>

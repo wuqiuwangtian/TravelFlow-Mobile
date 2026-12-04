@@ -2,6 +2,13 @@ export interface ForegroundSyncResult {
   state: "unpaired" | "idle" | "synced" | "blocked" | "retry";
   reason?: string;
   changed?: boolean;
+  scopeCheck?: {
+    state: "checked" | "mismatch" | "unavailable" | "unpaired" | "revoked" | "error";
+    reason?: string;
+    travelTitle?: string;
+    branchTitle?: string;
+    permissions?: Record<"can_write" | "can_lookup_receipt" | "can_read_expense_snapshot" | "can_read_itinerary_snapshot", boolean>;
+  };
 }
 
 // Each wake can start one pass. A pass re-reads the durable queue, so duplicate

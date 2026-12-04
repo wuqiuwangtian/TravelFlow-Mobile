@@ -707,7 +707,7 @@ node scripts/check-p1-trip-handoff.mjs --upgrade-pending --serial emulator-5580 
 
 ### 未预置旅行的 APK 对接 Windows 管理页
 
-桌面固定 `87c719271251beee6fd2c462a06062ca9267d4ce`。Windows 测试 Python 环境需有桌面后端依赖及 Playwright（实测 1.65.2），使用已安装的 Microsoft Edge。沿用上文的隔离 API 35 模拟器、`WIN_PY` 和当前 WLAN 地址 `WIN_IP`。先在仓外目录生成一次通用 APK，省略旅行参数。已有该版本通用 APK 时直接运行最后一条命令。
+当前通用 APK 使用支持授权范围查询的桌面固定提交 `ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4`。Windows 测试 Python 环境需有桌面后端依赖及 Playwright（实测 1.65.2），使用已安装的 Microsoft Edge。沿用上文的隔离 API 35 模拟器、`WIN_PY` 和当前 WLAN 地址 `WIN_IP`。先在仓外目录生成一次通用 APK，省略旅行参数。已有该版本通用 APK 时直接运行最后一条命令。
 
 ```sh
 project="$(mktemp -d)/project"
@@ -726,7 +726,7 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 
 ### 授权读取已有消费
 
-用上一节的 Windows 管理页和 API 35 命令，分别追加 `--snapshot`、`--snapshot-upgrade`。两次使用同一份无旅行种子的当前 APK。升级场景还从移动提交 `3948ac34bc649d3d8236c55127f168fd4fdab2a9` 生成旧 APK，须保留同一调试签名以便覆盖安装。两个模式均显式归档桌面 `bd3749e2f4a4ddcca867d6631a086afd74f40d73`，只使用隔离旅行与桌面前台服务。
+用上一节的 Windows 管理页和 API 35 命令，分别追加 `--snapshot`、`--snapshot-upgrade`。两次使用同一份无旅行种子的当前 APK。升级场景还从移动提交 `3948ac34bc649d3d8236c55127f168fd4fdab2a9` 生成旧 APK，须保留同一调试签名以便覆盖安装。两个模式均使用上节固定的桌面提交和隔离旅行。消费快照候选的来源提交为 `bd3749e2f4a4ddcca867d6631a086afd74f40d73`。
 
 候选包位于 `vendor/contracts/expense-snapshot-candidate`。在移动仓运行 `pnpm check:contracts` 即可离线核对文件集合和 SHA-256。需要复核导入来源时，可在两个仓库之外的临时目录展开固定 Git 对象，再逐文件比较：
 
@@ -751,3 +751,9 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 ```
 
 同版本旅行改名复用上述 `--itinerary` 命令。原生检查另覆盖改名回放、同版本变更分支名称和调整活动顺序，拒绝时核对 SQLite 快照正文的原始字节。
+
+### 重连时核对桌面授权
+
+沿用上述 Windows 隔离管理页、通用 APK 和 API 35 模拟器，将模式参数换为 `--scope`。该模式固定桌面 `ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4`，在测试目录中准备第二趟旅行。请求观察器只记录交换路径和 HTTP 状态。通过桌面管理页切换选择、显式改绑、恢复和撤销，用隔离控制面设置单项写入或回执查询权限。
+
+`pnpm check:contracts` 会核验移动仓的范围候选包和五组摘要。`python3 scripts/check-p1-snapshot-native.py --serial emulator-5580 --project "$project"` 使用生成 APK 的实际原生解析器和 SQLite 存储，覆盖范围、权限类型、原文投递标记和旧版迁移。

@@ -30,10 +30,57 @@ public final class SnapshotStoreCheck {
         }
     }
 
+    private static void rejectScope(String raw, String device, String code) throws Exception {
+        try { ExchangeScope.parse(raw, device); }
+        catch (IllegalArgumentException expected) {
+            check(code.equals(expected.getMessage()), "wrong scope rejection " + expected);
+            return;
+        }
+        throw new AssertionError("accepted invalid scope");
+    }
+
+    private static void checkScopes(File dir, JSONObject cases) throws Exception {
+        JSONArray scopes = cases.getJSONArray("scopes");
+        JSONArray canonical = cases.getJSONArray("scopeRaw");
+        for (int i = 0; i < canonical.length(); i++) {
+            String raw = canonical.getString(i);
+            JSONObject expected = new JSONObject(raw).getJSONObject("scope");
+            JSONObject scope = ExchangeScope.parse(raw, expected.getString("paired_device_id"));
+            check(expected.getString("scope_sha256").equals(scope.getString("scope_sha256")), "scope digest " + i);
+        }
+        JSONObject first = scopes.getJSONObject(0).getJSONObject("scope");
+        String device = first.getString("paired_device_id");
+        JSONObject trip = new JSONObject(cases.getJSONObject("trip").toString());
+        for (String key : new String[]{"dataset_id", "travel_id", "branch_id"}) trip.put(key, first.getString(key));
+        OfflineTripLedgerStore.bindManager(dir, trip, first.getString("source_device_id"), new byte[]{1});
+        for (int i = 0; i < scopes.length(); i++) {
+            JSONObject reply = scopes.getJSONObject(i);
+            if (reply.getBoolean("ok")) {
+                JSONObject body = reply.getJSONObject("scope");
+                JSONObject scope = ExchangeScope.parse(reply.toString(), body.getString("paired_device_id"));
+                check(OfflineTripLedgerStore.matchesExchangeScope(dir, scope) == (i < 2), "local scope " + i);
+            } else rejectScope(reply.toString(), device, "invalid_exchange_scope");
+        }
+        for (String key : new String[]{"dataset_id", "travel_id", "branch_id", "source_device_id"}) {
+            JSONObject changed = new JSONObject(first.toString()).put(key, first.getString(key) + "-different");
+            check(!OfflineTripLedgerStore.matchesExchangeScope(dir, changed), "scope mismatch " + key);
+        }
+        JSONArray badFlags = cases.getJSONArray("invalidScopeFlags");
+        for (int i = 0; i < badFlags.length(); i++)
+            rejectScope(badFlags.getJSONObject(i).toString(), device, "invalid_exchange_scope");
+        JSONObject invalid = new JSONObject(scopes.getJSONObject(0).toString());
+        invalid.getJSONObject("scope").put("scope_sha256", "wrong");
+        rejectScope(invalid.toString(), device, "invalid_exchange_scope");
+        rejectScope(scopes.getJSONObject(0).toString(), "other-paired-device", "scope_device_mismatch");
+        System.out.println("Exchange scope: " + canonical.length() + " canonical digests, " + scopes.length()
+                + " normative responses, four integer flags, four local identity mismatches, credential and digest checked");
+    }
+
     public static void main(String[] args) throws Exception {
         File dir = new File(args[0], "ledger");
         String rawCases = new String(Files.readAllBytes(new File(args[0], "cases.json").toPath()), StandardCharsets.UTF_8);
         JSONObject cases = new JSONObject(rawCases);
+        checkScopes(new File(args[0], "scope-ledger"), cases);
         JSONArray vectors = cases.getJSONArray("responses");
         for (int i = 0; i < 8; i++) {
             JSONObject reply = vectors.getJSONObject(i);
@@ -89,7 +136,16 @@ public final class SnapshotStoreCheck {
         JSONObject command = cases.getJSONObject("command");
         String op = command.getJSONObject("operation").getString("operation_id");
         check(OfflineTripLedgerStore.saveOfflineExpense(dir, command.toString(), cases.getString("canonical")).getBoolean("accepted"), "pending save");
-        byte[] originalWire = OfflineTripLedgerStore.deliveryBytes(dir, op, false);
+        File exportDir = new File(args[0], "export-ledger");
+        OfflineTripLedgerStore.bindManager(exportDir, trip, "android-business-A", new byte[]{1});
+        check(OfflineTripLedgerStore.saveOfflineExpense(exportDir, command.toString(), cases.getString("canonical"))
+                .getBoolean("accepted"), "export fixture save");
+        check(OfflineTripLedgerStore.exportOutboxCommands(exportDir).getInt("count") == 1, "export frozen command");
+        check(OfflineTripLedgerStore.firstDeliveryBytes(exportDir, op) == null, "no blind delivery after export");
+        OfflineTripLedgerStore.deliveryBytes(dir, op, true);
+        byte[] originalWire = OfflineTripLedgerStore.firstDeliveryBytes(dir, op);
+        check(originalWire != null, "fresh write-only command");
+        check(OfflineTripLedgerStore.firstDeliveryBytes(dir, op) == null, "uncertain write-only replay");
         check(vectors.getJSONObject(1).getJSONObject("snapshot").getString("revision_id").equals(
                 new JSONObject(new String(originalWire, StandardCharsets.UTF_8)).getString("expected_revision_id")), "first wire baseline");
         JSONObject before = OfflineTripLedgerStore.inspectLedger(dir);
@@ -113,21 +169,30 @@ public final class SnapshotStoreCheck {
         check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "wire changed");
         check("1|1|1".equals(sql(dir, "SELECT (SELECT count(*) FROM receipts)||'|'||(SELECT count(*) FROM expenses)||'|'||"
                 + "(SELECT count(*) FROM outbox WHERE delivery_state='pending_send')")), "unexpected financial writes");
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN possibly_sent");
+            db.setVersion(6);
+        }
+        OfflineTripLedgerStore.ensureInitialized(dir, trip.getString("dataset_id"), trip.getString("travel_id"),
+                trip.getString("branch_id"), trip.getString("current_revision_id"), "fixture");
+        check(OfflineTripLedgerStore.firstDeliveryBytes(dir, op) == null, "pre-upgrade frozen command is uncertain");
+        check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "legacy wire on v7 upgrade");
         // v6 adds only the itinerary cache table. Recreate the v5 schema around a
         // real expense snapshot and a frozen pending command, then reopen normally.
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN possibly_sent");
             db.execSQL("DROP TABLE itinerary_snapshot");
             db.setVersion(5);
         }
         OfflineTripLedgerStore.ensureInitialized(dir, trip.getString("dataset_id"), trip.getString("travel_id"),
                 trip.getString("branch_id"), trip.getString("current_revision_id"), "fixture");
         JSONObject migrated = OfflineTripLedgerStore.inspectLedger(dir);
-        check("6".equals(sql(dir, "PRAGMA user_version")), "migration version");
+        check("7".equals(sql(dir, "PRAGMA user_version")), "migration version");
         check(migrated.isNull("itinerarySnapshot"), "unexpected itinerary on upgrade");
         check(hash.equals(migrated.getJSONObject("desktopSnapshot").getString("snapshot_sha256")), "expense cache on upgrade");
         check(local.equals(migrated.getJSONArray("outbox").toString()), "pending command on upgrade");
         check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "wire on upgrade");
-        System.out.println("v5 cache and pending wire preserved after v6 migration");
+        System.out.println("v5/v6 cache and pending wire preserved after v7 migration");
         System.out.println("ES01–08 verified, ES09 rejected; first wire baseline, pending receipt dedup, duplicate refresh and five rollback cases passed");
     }
 }

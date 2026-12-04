@@ -21,10 +21,16 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
   };
   assert.deepEqual([initial.expenseCount, initial.paidCents], [1, 8635]);
   await command("grant", { source });
+  const assertReadPaused = () => {
+    const trace = readFileSync(path.join(work, "paths.log"), "utf8").trim().split(/\r?\n/);
+    assert.ok(trace.includes("/exchange/scope 200"));
+    assert.ok(!trace.some(line => line.startsWith("/exchange/expense-snapshot ")), "snapshot fetched without permission");
+  };
   if (!upgrade) {
     await refresh();
     await waitText("trip-snapshot-status", "请在桌面管理页开启消费快照读取授权");
     assert.equal((await ledger()).desktopSnapshot, null);
+    assertReadPaused();
     await command("grant-snapshot");
     await refresh();
     await waitText("trip-summary", "合计 ¥86.35");
@@ -42,7 +48,7 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
   assert.ok(bytes);
   if (upgrade) {
     await upgrade();
-    assert.equal(sql("PRAGMA user_version"), "6");
+    assert.equal(sql("PRAGMA user_version"), "7");
     assert.equal(wire(), bytes);
     assert.equal((await ledger()).outbox[0].operation_id, pending.operation_id);
   } else {
@@ -54,6 +60,7 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
     await waitText("trip-snapshot-status", "请在桌面管理页开启消费快照读取授权");
     await waitText("trip-sync-status", "对端已确认");
     assert.equal((await ledger()).desktopSnapshot, null);
+    assertReadPaused();
     await command("grant-snapshot");
   } else {
     const stop = Date.now() + 60000;
@@ -90,7 +97,7 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
   assert.deepEqual([desktop.expenseCount, desktop.paidCents, desktop.head], [2, 10358, snap.revision_id]);
   const trace = readFileSync(path.join(work, "paths.log"), "utf8").trim().split(/\r?\n/);
   assert.equal(trace.filter(line => line === "/exchange/expense-create 200").length, 1);
-  assert.ok(trace.includes("/exchange/expense-snapshot 403"));
+  assert.ok(!trace.includes("/exchange/expense-snapshot 403"));
   assert.ok(trace.includes("/exchange/expense-snapshot 200"));
   assert.ok(trace.slice(trace.indexOf("/exchange/expense-create 200") + 1).includes("/exchange/receipt-lookup 200") || upgrade);
   await airplane(true);

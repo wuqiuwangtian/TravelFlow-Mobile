@@ -75,7 +75,7 @@ final class OfflineTripLedgerStore {
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, true)) {
             db.beginTransaction();
             try {
-                if (db.getVersion() > 6) throw new IllegalStateException("Offline ledger requires a newer app");
+                if (db.getVersion() > 7) throw new IllegalStateException("Offline ledger requires a newer app");
                 db.execSQL("CREATE TABLE IF NOT EXISTS branch_head("
                         + "id INTEGER PRIMARY KEY CHECK(id=1), "
                         + "dataset_id TEXT NOT NULL, "
@@ -177,6 +177,12 @@ final class OfflineTripLedgerStore {
                     db.execSQL("CREATE TABLE itinerary_snapshot(id INTEGER PRIMARY KEY CHECK(id=1), revision_id TEXT NOT NULL, "
                             + "revision_seq INTEGER NOT NULL, snapshot_sha256 TEXT NOT NULL, body BLOB NOT NULL)");
                     db.setVersion(6);
+                }
+                if (db.getVersion() == 6) {
+                    db.execSQL("ALTER TABLE outbox_wire ADD COLUMN possibly_sent INTEGER NOT NULL DEFAULT 0 CHECK(possibly_sent IN (0,1))");
+                    // Older envelopes could already have been exported or sent before the app stopped.
+                    db.execSQL("UPDATE outbox_wire SET possibly_sent=1");
+                    db.setVersion(7);
                 }
                 if (trip != null) {
                     db.execSQL("INSERT OR REPLACE INTO manager_binding(id,trip_json,source_device_id,credential) VALUES(1,?,?,?)",
@@ -613,14 +619,17 @@ final class OfflineTripLedgerStore {
                 || !contract.equals(envelope.get("contract_id")) || !"0.1.0-candidate.1".equals(envelope.get("contract_version"))
                 || !envelope.containsKey("shared_contract_version") || envelope.get("shared_contract_version") != null
                 || !(envelope.get("snapshot") instanceof Map)) throw new IllegalArgumentException(error);
-        Map<?, ?> snapshot = (Map<?, ?>) envelope.get("snapshot");
-        Object digest = snapshot.remove("snapshot_sha256");
+        return verifiedBody((Map<?, ?>) envelope.get("snapshot"), channel, "snapshot_sha256", error);
+    }
+
+    static JSONObject verifiedBody(Map<?, ?> body, String channel, String digestKey, String error) throws Exception {
+        Object digest = body.remove(digestKey);
         StringBuilder canonical = new StringBuilder();
-        appendCanonicalValue(canonical, snapshot);
+        appendCanonicalValue(canonical, body);
         String document = "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"" + channel
                 + "\",\"intent\":" + canonical + "}";
         if (!BridgeCreateLedgerStore.sha256Hex(document).equals(digest)) throw new IllegalArgumentException(error);
-        return new JSONObject(canonical.toString()).put("snapshot_sha256", digest);
+        return new JSONObject(canonical.toString()).put(digestKey, digest);
     }
 
     static void appendCanonicalValue(StringBuilder sb, Object value) {
@@ -979,16 +988,35 @@ final class OfflineTripLedgerStore {
     }
 
     static byte[] deliveryBytes(File dir, String operationId, boolean lookup) throws Exception {
-        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false);
-             Cursor row = db.rawQuery("SELECT o.dataset_id,o.source_device_id,o.operation_id,CAST(w.raw_command_json AS BLOB) "
-                     + "FROM outbox o LEFT JOIN outbox_wire w ON w.outbox_seq=o.seq WHERE o.operation_id=?", new String[]{operationId})) {
-            if (row.getCount() != 1 || !row.moveToFirst()) throw new IllegalArgumentException("Missing or ambiguous operation");
-            if (row.isNull(3)) return null;
-            if (!lookup) return row.getBlob(3);
-            JSONObject operation = new JSONObject().put("dataset_id", row.getString(0))
-                    .put("source_device_id", row.getString(1)).put("operation_id", row.getString(2));
-            return new JSONObject().put("profile", "p1-host-query-1").put("kind", "receipt.lookup")
-                    .put("operation", operation).toString().getBytes(StandardCharsets.UTF_8);
+        return prepareDeliveryBytes(dir, operationId, lookup, false);
+    }
+
+    // Only for write-only grants. Compare-and-mark inside a transaction before the caller can send.
+    static byte[] firstDeliveryBytes(File dir, String operationId) throws Exception {
+        return prepareDeliveryBytes(dir, operationId, false, true);
+    }
+
+    private static byte[] prepareDeliveryBytes(File dir, String operationId, boolean lookup, boolean firstOnly) throws Exception {
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.beginTransactionNonExclusive();
+            try (Cursor row = db.rawQuery("SELECT o.dataset_id,o.source_device_id,o.operation_id,CAST(w.raw_command_json AS BLOB),"
+                    + "o.seq,w.possibly_sent,o.delivery_state FROM outbox o LEFT JOIN outbox_wire w ON w.outbox_seq=o.seq "
+                    + "WHERE o.operation_id=?", new String[]{operationId})) {
+                if (row.getCount() != 1 || !row.moveToFirst()) throw new IllegalArgumentException("Missing or ambiguous operation");
+                if (row.isNull(3)) return null;
+                if (lookup) {
+                    JSONObject operation = new JSONObject().put("dataset_id", row.getString(0))
+                            .put("source_device_id", row.getString(1)).put("operation_id", row.getString(2));
+                    return new JSONObject().put("profile", "p1-host-query-1").put("kind", "receipt.lookup")
+                            .put("operation", operation).toString().getBytes(StandardCharsets.UTF_8);
+                }
+                if (firstOnly && (row.getInt(5) != 0 || !DELIVERY_STATE_PENDING_SEND.equals(row.getString(6)))) return null;
+                byte[] bytes = row.getBlob(3);
+                if (row.getInt(5) == 0)
+                    db.execSQL("UPDATE outbox_wire SET possibly_sent=1 WHERE outbox_seq=?", new Object[]{row.getLong(4)});
+                db.setTransactionSuccessful();
+                return bytes;
+            } finally { db.endTransaction(); }
         }
     }
 
@@ -1200,6 +1228,16 @@ final class OfflineTripLedgerStore {
                 new String[]{snapshot.getString("dataset_id"), snapshot.getString("travel_id"), snapshot.getString("branch_id")})) {
             if (!scope.moveToFirst()) throw new IllegalArgumentException(error);
             return scope.getString(0);
+        }
+    }
+
+    static boolean matchesExchangeScope(File dir, JSONObject scope) throws Exception {
+        if (!new File(dir, "store.db").isFile()) return false;
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            return BridgeLedgerStore.queryLong(db, "SELECT EXISTS(SELECT 1 FROM manager_binding b JOIN branch_head h "
+                    + "ON b.id=h.id WHERE h.dataset_id=? AND h.travel_id=? AND h.branch_id=? AND b.source_device_id=?)",
+                    new String[]{scope.getString("dataset_id"), scope.getString("travel_id"), scope.getString("branch_id"),
+                            scope.getString("source_device_id")}) == 1;
         }
     }
 
@@ -1462,9 +1500,15 @@ final class OfflineTripLedgerStore {
                     out.put("baseline_source", head.getString(4));
                 }
             }
-            JSArray items = readOutboxArray(db, true);
-            out.put("count", items.length());
-            out.put("items", items);
+            db.beginTransactionNonExclusive();
+            try {
+                JSArray items = readOutboxArray(db, true);
+                db.execSQL("UPDATE outbox_wire SET possibly_sent=1 WHERE possibly_sent=0 AND outbox_seq IN ("
+                        + "SELECT seq FROM outbox WHERE delivery_state='pending_send')");
+                out.put("count", items.length());
+                out.put("items", items);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
         }
         return out;
     }
