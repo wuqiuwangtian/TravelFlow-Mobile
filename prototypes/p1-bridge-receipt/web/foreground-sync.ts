@@ -5,9 +5,49 @@ export interface ForegroundSyncResult {
   scopeCheck?: {
     state: "checked" | "mismatch" | "unavailable" | "unpaired" | "revoked" | "error";
     reason?: string;
+    grantVersion?: string;
     travelTitle?: string;
     branchTitle?: string;
     permissions?: Record<"can_write" | "can_lookup_receipt" | "can_read_expense_snapshot" | "can_read_itinerary_snapshot", boolean>;
+  };
+}
+
+export function interruptedExchange(result: ForegroundSyncResult) {
+  return result.reason === "HTTP_409_grant_version_mismatch" || result.reason === "scope_grant_version_changed"
+    || result.reason === "HTTP_504_exchange_timeout" || result.reason === "HTTP_503_device_exchange_busy"
+    || result.reason === "delivery_unconfirmed";
+}
+
+// One foreground wake can schedule writes and two independent snapshot readers. If any
+// request loses its grant or its result, discard the other requests from that wake.
+// Only a later wake can check the authoritative scope and start another native pass.
+export function createExchangeQueue(checkScope: () => Promise<ForegroundSyncResult>) {
+  let tail: Promise<void> = Promise.resolve();
+  let generation = 0;
+  let lastInterruption: ForegroundSyncResult | undefined;
+  return (exchange: () => Promise<ForegroundSyncResult>): Promise<ForegroundSyncResult> => {
+    const scheduled = generation;
+    const next = tail.then(async () => {
+      if (scheduled !== generation && lastInterruption) return lastInterruption;
+      if (lastInterruption) {
+        const check = await checkScope();
+        if (check.scopeCheck?.state !== "checked" || !check.scopeCheck.grantVersion) {
+          generation++;
+          lastInterruption = { ...check, state: check.state === "blocked" ? "blocked" : "retry", changed: false };
+          return lastInterruption;
+        }
+        lastInterruption = undefined;
+      }
+      const result = await exchange();
+      if (interruptedExchange(result)) {
+        generation++;
+        // Only the completed operation may report its own earlier, committed changes.
+        lastInterruption = { ...result, state: "retry", changed: false };
+      }
+      return result;
+    });
+    tail = next.then(() => {}, () => {});
+    return next;
   };
 }
 

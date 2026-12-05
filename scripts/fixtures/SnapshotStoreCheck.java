@@ -55,10 +55,10 @@ public final class SnapshotStoreCheck {
         OfflineTripLedgerStore.bindManager(dir, trip, first.getString("source_device_id"), new byte[]{1});
         for (int i = 0; i < scopes.length(); i++) {
             JSONObject reply = scopes.getJSONObject(i);
-            if (reply.getBoolean("ok")) {
+            if (reply.getBoolean("ok") && "0.1.0-candidate.2".equals(reply.optString("contract_version"))) {
                 JSONObject body = reply.getJSONObject("scope");
                 JSONObject scope = ExchangeScope.parse(reply.toString(), body.getString("paired_device_id"));
-                check(OfflineTripLedgerStore.matchesExchangeScope(dir, scope) == (i < 2), "local scope " + i);
+                check(OfflineTripLedgerStore.matchesExchangeScope(dir, scope) == first.getString("travel_id").equals(body.getString("travel_id")), "local scope " + i);
             } else rejectScope(reply.toString(), device, "invalid_exchange_scope");
         }
         for (String key : new String[]{"dataset_id", "travel_id", "branch_id", "source_device_id"}) {
@@ -68,6 +68,12 @@ public final class SnapshotStoreCheck {
         JSONArray badFlags = cases.getJSONArray("invalidScopeFlags");
         for (int i = 0; i < badFlags.length(); i++)
             rejectScope(badFlags.getJSONObject(i).toString(), device, "invalid_exchange_scope");
+        JSONArray badVersions = cases.getJSONArray("invalidGrantVersions");
+        for (int i = 0; i < badVersions.length(); i++)
+            rejectScope(badVersions.getJSONObject(i).toString(), device, "invalid_exchange_scope");
+        JSONObject changedVersion = new JSONObject(scopes.getJSONObject(0).toString());
+        changedVersion.getJSONObject("scope").put("grant_version", "gv-a1b2c3d4e5f6-3");
+        rejectScope(changedVersion.toString(), device, "invalid_exchange_scope");
         JSONObject invalid = new JSONObject(scopes.getJSONObject(0).toString());
         invalid.getJSONObject("scope").put("scope_sha256", "wrong");
         rejectScope(invalid.toString(), device, "invalid_exchange_scope");

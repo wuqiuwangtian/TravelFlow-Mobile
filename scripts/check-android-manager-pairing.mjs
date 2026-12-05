@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSy
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { checkGrantVersion } from "./check-grant-version-android.mjs";
 import { checkManagerScope } from "./check-manager-scope.mjs";
 import { checkItinerarySnapshot } from "./check-itinerary-snapshot-android.mjs";
 import { checkExpenseSnapshot } from "./check-expense-snapshot-android.mjs";
@@ -18,7 +19,7 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" } } });
 const { serial, bind } = values;
 assert.equal(serial, "emulator-5580");
 assertIsolatedAvd(serial);
@@ -26,8 +27,8 @@ const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
 const snapshot = values.snapshot || values["snapshot-upgrade"];
-assert.ok([snapshot, values.itinerary, values.repair, values.scope].filter(Boolean).length <= 1);
-const ref = "ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4";
+assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"]].filter(Boolean).length <= 1);
+const ref = "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
 const native = file => capture("wslpath", ["-w", file]);
@@ -134,10 +135,10 @@ async function run() {
 
   const environment = { ...process.env };
   const dropMarker = path.join(work, "drop-claim-once");
-  if (values.repair || snapshot || values.itinerary || values.scope) {
+  if (values.repair || snapshot || values.itinerary || values.scope || values["grant-version"]) {
     const hooks = path.join(work, "observer");
     mkdirSync(hooks);
-    const fixture = values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
+    const fixture = values["grant-version"] ? "p1-grant-version-fixture.py" : values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
     copyFileSync(path.join("scripts", fixture), path.join(hooks, "sitecustomize.py"));
     environment.WSLENV = [environment.WSLENV, "PYTHONPATH/w", "TRAVELFLOW_TEST_CLAIM_DROP/w"].filter(Boolean).join(":");
     environment.PYTHONPATH = native(hooks);
@@ -178,6 +179,10 @@ async function run() {
   assert.notEqual(source, pending.deviceId);
   assert.equal(opened.expenseCount, 0);
 
+  if (values["grant-version"]) {
+    await checkGrantVersion({ cdp, command, cold, airplane, save, sql, ledger, waitText, source, work, ref, apkSha, trip });
+    return;
+  }
   if (values.scope) {
     await checkManagerScope({ cdp, command, cold, airplane, save, sql, ledger, waitText, source, initial, work, ref, apkSha, trip, deviceId: pending.deviceId });
     return;

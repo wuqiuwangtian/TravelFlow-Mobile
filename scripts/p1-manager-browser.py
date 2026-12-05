@@ -115,6 +115,30 @@ class ManagerPage:
             data = subprocess.check_output([sys.executable, "-X", "utf8", "backend/scripts/exchange_trip_handoff.py",
                                             "add-second-fictional-trip", "--database", str(db)])
             return json.loads(data)["second_trip"]
+        if action in ("fixture-create", "fixture-edit", "branch-queue"):
+            database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+            cli = [sys.executable, "-X", "utf8", "backend/scripts/exchange_trip_handoff.py"]
+            if action == "fixture-create":
+                cmd = request["command"]
+                scope = self.folder / "second-trip-fixture-scope.json"
+                scope.write_text(json.dumps(dict(dataset_id=cmd["operation"]["dataset_id"],
+                    authorized_devices=[cmd["operation"]["source_device_id"]],
+                    authorized_targets=[{k: cmd["target"][k] for k in ("travel_id", "branch_id")}],
+                    can_write=True, can_lookup_receipt=True)), encoding="utf-8")
+                args = ["receive", "--database", str(database), "--scope", str(scope), "--input", "-"]
+                result = json.loads(subprocess.check_output(cli + args, input=json.dumps(cmd).encode("utf-8")))
+                assert result["state"] == "committed"
+                return {"head": result["receipt"]["result_revision_id"]}
+            if action == "fixture-edit":
+                args = ["edit-expense", "--database", str(database), "--version-id", request["revision"],
+                        "--expense-id", request["entity"], "--amount", request["amount"]]
+                result = json.loads(subprocess.check_output(cli + args))
+                assert result["ok"]
+                return {"head": result["version_id"]}
+            with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+                states = db.execute("SELECT operation_id, delivery_state FROM exchange_outbound_operations "
+                                    "WHERE branch_id=? ORDER BY operation_id", (request["branch"],)).fetchall()
+            return {"rows": states}
         if action == "select-target":
             page.locator("#sync-trip-select").select_option(request["travel"])
             page.locator("#sync-branch-select").select_option(request["branch"])

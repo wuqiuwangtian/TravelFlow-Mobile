@@ -42,6 +42,7 @@ import org.json.JSONObject;
 
 @CapacitorPlugin(name = "DesktopPairing")
 public class DesktopPairingPlugin extends Plugin {
+    private static final String LEGACY_FIXTURE = "legacy-seeded-fixture";
     private static final String ALIAS = "travelflow.isolated.desktop.v1";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile boolean inForeground = true;
@@ -68,11 +69,11 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private static JSONObject request(JSONObject peer, String route, JSONObject body, boolean authenticated) throws Exception {
-        return requestBytes(peer, route, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8), authenticated);
+        return requestBytes(peer, route, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8), authenticated, null);
     }
 
-    private static JSONObject requestBytes(JSONObject peer, String route, byte[] body, boolean authenticated) throws Exception {
-        JSONObject reply = new JSONObject(requestText(peer, route, body, authenticated, 32768));
+    private static JSONObject requestBytes(JSONObject peer, String route, byte[] body, boolean authenticated, String grantVersion) throws Exception {
+        JSONObject reply = new JSONObject(requestText(peer, route, body, authenticated, 32768, grantVersion));
         if (!reply.getBoolean("ok")) throw httpFailure(200, reply);
         return reply;
     }
@@ -83,7 +84,7 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private static String requestText(JSONObject peer, String route, byte[] body, boolean authenticated,
-            int maxResponseBytes) throws Exception {
+            int maxResponseBytes, String grantVersion) throws Exception {
         String pin = peer.getString("pin");
         X509TrustManager trust = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -112,6 +113,13 @@ public class DesktopPairingPlugin extends Plugin {
             if (authenticated) {
                 conn.setRequestProperty("Authorization", "Bearer " + peer.getString("token"));
                 conn.setRequestProperty("X-Device-Id", peer.getString("device"));
+            }
+            if ("/exchange/scope".equals(route)) {
+                conn.setRequestProperty("X-Exchange-Scope-Version", ExchangeScope.VERSION);
+            } else if (route.startsWith("/exchange/")) {
+                if (grantVersion == null || (LEGACY_FIXTURE.equals(grantVersion) && peer.optBoolean("manager")))
+                    throw new Failure("grant_version_required");
+                if (!LEGACY_FIXTURE.equals(grantVersion)) conn.setRequestProperty("X-Exchange-Grant-Version", grantVersion);
             }
             if (body != null) {
                 conn.setRequestMethod("POST");
@@ -410,14 +418,18 @@ public class DesktopPairingPlugin extends Plugin {
             return result;
         });
     }
-    private void requireScope(JSONObject peer, String permission) throws ScopeFailure {
+    private String requireScope(JSONObject peer, String permission) throws ScopeFailure {
         // The historical seed-only harness uses the older exchange contract. The manager flag is
         // inside the saved encrypted credential; callers cannot turn this check off on a binding.
-        if (!peer.optBoolean("manager")) return;
+        if (!peer.optBoolean("manager")) {
+            // A normal unseeded APK upgraded from the file-backed prototype must fail closed too.
+            try (InputStream fixture = getContext().getAssets().open("public/offline-trip-seed.json")) { return LEGACY_FIXTURE; }
+            catch (IOException absent) { throw new ScopeFailure("manager_binding_required"); }
+        }
         scopeReport = new JSObject();
         String code;
         try {
-            String raw = requestText(peer, "/exchange/scope", null, true, 32768);
+            String raw = requestText(peer, "/exchange/scope", null, true, 32768, null);
             JSONObject scope = ExchangeScope.parse(raw, peer.getString("device"));
             scopeReport.put("travelTitle", scope.getString("travel_title"));
             scopeReport.put("branchTitle", scope.getString("branch_title"));
@@ -427,7 +439,9 @@ public class DesktopPairingPlugin extends Plugin {
             JSONObject permissions = scope.getJSONObject("permissions");
             scopeReport.put("permissions", permissions);
             scopeReport.put("state", "checked");
-            if (permission == null || permissions.getBoolean(permission)) return;
+            String version = scope.getString("grant_version");
+            scopeReport.put("grantVersion", version);
+            if (permission == null || permissions.getBoolean(permission)) return version;
             throw new ScopeFailure("scope_permission_" + permission);
         } catch (ScopeFailure failure) {
             code = failure.code;
@@ -448,6 +462,11 @@ public class DesktopPairingPlugin extends Plugin {
         throw new ScopeFailure(code);
     }
 
+    private void verifyForAdoption(JSONObject peer, String permission, String usedVersion) throws ScopeFailure {
+        String current = requireScope(peer, permission);
+        if (!usedVersion.equals(current)) throw new ScopeFailure("scope_grant_version_changed");
+    }
+
     @PluginMethod public void checkExchangeScope(PluginCall call) {
         execute(call, () -> {
             if (!inForeground || readClaim() != null) return syncResult("retry", "claim_pending", false);
@@ -461,14 +480,14 @@ public class DesktopPairingPlugin extends Plugin {
 
     private JSObject exchangeExpense(JSONObject peer, File dir, String op, boolean lookup, boolean firstSendOnly) throws Exception {
         String permission = lookup ? "can_lookup_receipt" : "can_write";
-        requireScope(peer, permission);
+        String version = requireScope(peer, permission);
         byte[] payload = firstSendOnly ? OfflineTripLedgerStore.firstDeliveryBytes(dir, op)
                 : OfflineTripLedgerStore.deliveryBytes(dir, op, lookup);
         if (firstSendOnly && payload == null) throw new ScopeFailure("scope_lookup_required");
         if (payload == null) throw new Failure("wire_not_ready");
         JSONObject reply;
         try {
-            reply = requestBytes(peer, lookup ? "/exchange/receipt-lookup" : "/exchange/expense-create", payload, true);
+            reply = requestBytes(peer, lookup ? "/exchange/receipt-lookup" : "/exchange/expense-create", payload, true, version);
         } catch (javax.net.ssl.SSLException e) {
             throw e;
         } catch (IOException e) {
@@ -480,7 +499,7 @@ public class DesktopPairingPlugin extends Plugin {
                 && reply.has("receipt") && reply.isNull("receipt")) {
             throw new Failure("receipt_not_found");
         }
-        requireScope(peer, permission);
+        verifyForAdoption(peer, permission, version);
         if (!OfflineTripLedgerStore.confirmDelivery(dir, op, reply).getBoolean("accepted"))
             throw new Failure("receipt_mismatch");
         JSObject result = new JSObject();
@@ -516,8 +535,8 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private JSObject pullPatch(JSONObject peer) throws Exception {
-        requireScope(peer, "can_write");
-        org.json.JSONArray items = request(peer, "/exchange/expense-patch/pull", new JSONObject(), true)
+        String version = requireScope(peer, "can_write");
+        org.json.JSONArray items = requestBytes(peer, "/exchange/expense-patch/pull", "{}".getBytes(StandardCharsets.UTF_8), true, version)
                 .getJSONArray("items");
         JSObject result = new JSObject();
         result.put("available", items.length() > 0);
@@ -527,7 +546,7 @@ public class DesktopPairingPlugin extends Plugin {
         JSONObject item = items.getJSONObject(0);
         String raw = item.getString("raw_command_json");
         File dir = OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir());
-        requireScope(peer, "can_write");
+        verifyForAdoption(peer, "can_write", version);
         JSObject applied = OfflineTripLedgerStore.receiveDesktopCommand(dir, raw, item);
         if (!applied.getBoolean("ok")) throw new Failure(applied.getString("error"));
         JSONObject receipt = applied.getJSONObject("receipt");
@@ -549,8 +568,9 @@ public class DesktopPairingPlugin extends Plugin {
         JSONObject lookup = OfflineTripLedgerStore.receiveDesktopCommand(dir, lastPatchQuery.toString());
         JSONObject receipt = lookup.optJSONObject("receipt");
         if (receipt == null) throw new Failure("receipt_not_found");
-        requireScope(peer, "can_write");
-        JSONObject reply = request(peer, "/exchange/expense-patch/confirm", lookup, true);
+        String version = requireScope(peer, "can_write");
+        JSONObject reply = requestBytes(peer, "/exchange/expense-patch/confirm",
+                lookup.toString().getBytes(StandardCharsets.UTF_8), true, version);
         if (!reply.getBoolean("confirmed") || !receipt.getString("result_revision_id")
                 .equals(reply.getJSONObject("record").getString("confirmed_mobile_revision_id")))
             throw new Failure("receipt_mismatch");
@@ -572,6 +592,12 @@ public class DesktopPairingPlugin extends Plugin {
     private JSObject syncResult(String state, String reason, boolean changed) {
         JSObject result = new JSObject();
         result.put("state", state);
+        if ("HTTP_409_grant_version_mismatch".equals(reason) || "scope_grant_version_changed".equals(reason)
+                || "HTTP_504_exchange_timeout".equals(reason) || "HTTP_503_device_exchange_busy".equals(reason)) {
+            scopeReport = new JSObject();
+            scopeReport.put("state", "error");
+            scopeReport.put("reason", reason);
+        }
         if (scopeReport != null) result.put("scopeCheck", scopeReport);
         result.put("changed", changed);
         if (reason != null) result.put("reason", reason);
@@ -597,9 +623,9 @@ public class DesktopPairingPlugin extends Plugin {
                 String halt = peer.optString("syncStop");
                 if (halt.equals("HTTP_403_device_revoked") || halt.equals("HTTP_401_unauthorized"))
                     return syncResult("blocked", halt, false);
-                requireScope(peer, permission);
-                String raw = requestText(peer, route, null, true, 4 * 1024 * 1024);
-                requireScope(peer, permission);
+                String version = requireScope(peer, permission);
+                String raw = requestText(peer, route, null, true, 4 * 1024 * 1024, version);
+                verifyForAdoption(peer, permission, version);
                 boolean changed = adopt.apply(ledgerDir(), raw);
                 return syncResult("synced", null, changed);
             } catch (Exception e) {
@@ -664,7 +690,7 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private static boolean isMutableGrantError(String code) {
-        return code.equals("HTTP_403_exchange_not_authorized") || code.equals("HTTP_403_unauthorized")
+        return code.equals("HTTP_409_grant_version_mismatch") || code.equals("HTTP_403_exchange_not_authorized") || code.equals("HTTP_403_unauthorized")
                 || code.equals("HTTP_404_target_not_found") || code.equals("HTTP_409_target_unavailable");
     }
 

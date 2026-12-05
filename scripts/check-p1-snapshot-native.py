@@ -66,8 +66,9 @@ def cases():
         del body["snapshot_sha256"]
         body["snapshot_sha256"] = hashlib.sha256(wrap("itinerary_snapshot", body).encode()).hexdigest()
         fixtures[case] = reply
-    scope_dir = ROOT / "vendor/contracts/exchange-scope-candidate"
-    scopes = [s["expected"]["response"] for s in json.loads((scope_dir / "normative-vectors.json").read_text())["scenarios"]]
+    scope_dir = ROOT / "vendor/contracts/exchange-scope-candidate.2"
+    scopes = [s["expected"]["response"] for s in json.loads((scope_dir / "normative-vectors.json").read_text())["scenarios"]
+              if s["input"].get("route") == "GET /exchange/scope"]
     fixtures["scopes"] = scopes
     # Keep raw key order from each canonical vector, including the reordered grant.
     scope_raw = []
@@ -85,6 +86,16 @@ def cases():
         body["scope_sha256"] = hashlib.sha256(wrap("exchange_scope", body).encode()).hexdigest()
         invalid.append(reply)
     fixtures["invalidScopeFlags"] = invalid
+    # Digest-valid malformed versions must still fail closed.
+    invalid_versions = []
+    for version in (None, "", "gv-a1b2c3d4e5f6-01", "gv-A1b2c3d4e5f6-1", "gv-a1b2c3d4e5f6-" + "9" * 49):
+        reply = deepcopy(scopes[0])
+        body = reply["scope"]
+        body["grant_version"] = version
+        del body["scope_sha256"]
+        body["scope_sha256"] = hashlib.sha256(wrap("exchange_scope", body).encode()).hexdigest()
+        invalid_versions.append(reply)
+    fixtures["invalidGrantVersions"] = invalid_versions
     return fixtures
 
 

@@ -1,5 +1,5 @@
 import { Capacitor, registerPlugin } from "./capacitor-core.js";
-import { createForegroundSync, type ForegroundSyncResult } from "./foreground-sync.js";
+import { createExchangeQueue, createForegroundSync, interruptedExchange, type ForegroundSyncResult } from "./foreground-sync.js";
 import { renderItinerary, type ItinerarySnapshot } from "./itinerary-snapshot.js";
 import { rowAmount, snapshotAmounts, snapshotOrigin, type DesktopSnapshot, type SnapshotExpense } from "./expense-snapshot.js";
 import { summarizeLedger } from "./ledger-core.js";
@@ -1755,6 +1755,10 @@ const scopeReasons: Record<string, string> = {
   HTTP_403_device_revoked: "桌面已撤销此设备，已停止交换，请重新配对",
   HTTP_401_unauthorized: "配对凭据失效，请重新配对",
   HTTP_404_target_not_found: "桌面授权的旅行或分支已删除，已暂停交换",
+  HTTP_409_grant_version_mismatch: "桌面授权版本已变更，本轮交换已暂停，将重新核对目标和权限",
+  scope_grant_version_changed: "交换期间桌面授权版本已变更，将重新核对后再处理",
+  HTTP_504_exchange_timeout: "桌面处理超时，结果待核实。已保留本机记录，将重新核对授权",
+  HTTP_503_device_exchange_busy: "桌面正在完成同一设备的交换，稍后将重新核对授权",
   HTTP_409_target_unavailable: "桌面授权的旅行或分支当前不可用，已暂停交换",
   HTTP_503_exchange_not_enabled: "桌面尚未开启旅行交换，已暂停交换",
   HTTP_404_not_found: "桌面不支持授权范围查询，请检查桌面版本",
@@ -1764,12 +1768,20 @@ const scopeReasons: Record<string, string> = {
 function presentScope(result: ForegroundSyncResult) {
   if (!managerPairing) return;
   const check = result.scopeCheck;
+  if (interruptedExchange(result)) {
+    delete scopeStatus.dataset.grantVersion;
+    scopeStatus.dataset.state = "error";
+    scopeStatus.textContent = (scopeReasons[result.reason!] ?? "本次连接中断，将重新核对桌面授权") + `（${result.reason}）`;
+    return;
+  }
   if (check?.state === "checked" && check.permissions) {
     const p = check.permissions;
     const label = (allowed: boolean) => allowed ? "已授权" : "未授权";
     scopeStatus.dataset.state = "checked";
+    scopeStatus.dataset.grantVersion = check.grantVersion ?? "";
     scopeStatus.textContent = `授权目标一致 · ${check.travelTitle} · ${check.branchTitle} · 写入${label(p.can_write)} · 回执查询${label(p.can_lookup_receipt)} · 消费快照${label(p.can_read_expense_snapshot)} · 行程快照${label(p.can_read_itinerary_snapshot)}`;
   } else if (check || result.reason === "HTTP_403_device_revoked" || result.reason === "HTTP_401_unauthorized") {
+    delete scopeStatus.dataset.grantVersion;
     const code = check?.reason ?? result.reason ?? "unknown";
     scopeStatus.dataset.state = check?.state ?? (code === "HTTP_403_device_revoked" ? "revoked" : "unpaired");
     scopeStatus.textContent = (scopeReasons[code] ?? "暂时无法核对桌面授权，已暂停交换并保留本机数据") + `（${code}）`;
@@ -1777,14 +1789,16 @@ function presentScope(result: ForegroundSyncResult) {
 }
 scopeRefresh.onclick = async () => {
   if (!navigator.onLine) {
+    delete scopeStatus.dataset.grantVersion;
     scopeStatus.dataset.state = "offline";
     scopeStatus.textContent = "当前离线，联网后将重新核对授权";
     return;
   }
   scopeRefresh.disabled = true;
   try {
-    presentScope(await pairing.checkExchangeScope());
-    wakeLedgerSync();
+    const check = await pairing.checkExchangeScope();
+    presentScope(check);
+    if (check.scopeCheck?.state === "checked" && check.scopeCheck.grantVersion) wakeLedgerSync();
   } catch {
     scopeStatus.dataset.state = "error";
     scopeStatus.textContent = "暂时无法核对桌面授权，保留本机数据";
@@ -1794,6 +1808,8 @@ scopeRefresh.onclick = async () => {
 };
 
 function syncMessage(result: ForegroundSyncResult): string {
+  if (result.reason === "HTTP_504_exchange_timeout" || result.reason === "delivery_unconfirmed")
+    return `本次投递结果待核实，已保留本机记录，将查询原操作回执（${result.reason}）`;
   if (result.reason && scopeReasons[result.reason]) return scopeReasons[result.reason] + `（${result.reason}）`;
   if (result.state === "blocked") {
     const reason = result.reason ?? "";
@@ -1806,6 +1822,8 @@ function syncMessage(result: ForegroundSyncResult): string {
   if (result.state === "unpaired" && result.reason?.includes("not_authorized")) return "等待桌面授权";
   return "";
 }
+
+const enqueueExchange = createExchangeQueue(() => pairing.checkExchangeScope());
 
 const snapshotStatus = byId<HTMLParagraphElement>("trip-snapshot-status");
 const itineraryStatus = byId<HTMLParagraphElement>("trip-itinerary-status");
@@ -1824,7 +1842,7 @@ function snapshotReader(options: {
     pollMs: 15000,
     available: () => syncReady && managerPairing && !!currentTripState?.initialized && !manualSyncFixture
       && !pagePaused && !document.hidden && navigator.onLine,
-    exchange: options.exchange,
+    exchange: () => enqueueExchange(options.exchange),
     present: async (result) => {
       presentScope(result);
       const reason = result.reason;
@@ -1874,7 +1892,7 @@ const itinerarySync = snapshotReader({
 
 const foregroundSync = createForegroundSync({
   available: () => syncReady && !!currentTripState?.initialized && !manualSyncFixture && !pagePaused && !document.hidden && navigator.onLine,
-  exchange: () => pairing.syncForeground(),
+  exchange: () => managerPairing ? enqueueExchange(() => pairing.syncForeground()) : pairing.syncForeground(),
   present: async (result) => {
     presentScope(result);
     const notice = syncMessage(result);
@@ -1886,7 +1904,7 @@ const foregroundSync = createForegroundSync({
       if (ledgerRefreshNeeded) {
         renderOfflineTripLedger(await bridge.inspectOfflineTripLedger());
         ledgerRefreshNeeded = false;
-        void snapshotSync.wake();
+        if (!interruptedExchange(result)) void snapshotSync.wake();
       }
     }
   },
@@ -1923,6 +1941,7 @@ window.addEventListener("pagehide", pauseForegroundSync);
 window.addEventListener("pageshow", resumeForegroundSync);
 window.addEventListener("offline", () => {
   stopLedgerTimers();
+  delete scopeStatus.dataset.grantVersion;
   scopeStatus.dataset.state = "offline";
   scopeStatus.textContent = "当前离线，联网后将重新核对授权";
 });

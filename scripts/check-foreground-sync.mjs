@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createForegroundSync } from "../prototypes/p1-bridge-receipt/web/foreground-sync.ts";
+import { createExchangeQueue, createForegroundSync } from "../prototypes/p1-bridge-receipt/web/foreground-sync.ts";
 
 test("foreground wakes share one exchange; hidden and blocked sessions stop polling", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -60,4 +60,24 @@ test("awaiting a trip grant keeps polling; transient failure backs off and recov
     assert.equal(calls, before + 1);
   }
   sync.cancelTimer();
+});
+
+test("a stale grant cancels queued readers until a fresh version is checked", async () => {
+  let version;
+  const queue = createExchangeQueue(async () => ({
+    state: "idle", scopeCheck: { state: "checked", grantVersion: version },
+  }));
+  let reads = 0;
+  const read = () => { reads++; return { state: "synced" }; };
+  const results = await Promise.all([
+    queue(() => ({ state: "retry", reason: "HTTP_409_grant_version_mismatch", changed: true })),
+    queue(read),
+    queue(read),
+  ]);
+  assert.deepEqual(results.map(result => result.changed), [true, false, false]);
+  assert.equal((await queue(read)).state, "retry");
+  assert.equal(reads, 0);
+  version = "gv-a1b2c3d4e5f6-3";
+  assert.equal((await queue(read)).state, "synced");
+  assert.equal(reads, 1);
 });

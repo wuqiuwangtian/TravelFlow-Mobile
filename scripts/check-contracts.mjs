@@ -89,3 +89,5 @@ function verifyReadOnlyCandidate(directory, digest, channel) {
 verifyReadOnlyCandidate("itinerary-day-snapshot-candidate", "66c4aa5e95493d96453411de0ae25812027371a55fdb4c6990269e69f1eb3c59", "itinerary_snapshot");
 // Desktop ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4.
 verifyReadOnlyCandidate("exchange-scope-candidate", "c75de7d848dfa217ea66806fda2f2f5074e7fc419b59d32493311aecb1b119e2", "exchange_scope");
+// Desktop d6bd4afc43cde2e77bb61d256ef83bdc4b65424b.
+verifyReadOnlyCandidate("exchange-scope-candidate.2", "60a15d2d1014a57de72832bc1334c3e01d507b5e73f3197f3ff447458debb32d", "exchange_scope");

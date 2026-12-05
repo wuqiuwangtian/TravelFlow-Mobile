@@ -754,6 +754,18 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 
 ### 重连时核对桌面授权
 
-沿用上述 Windows 隔离管理页、通用 APK 和 API 35 模拟器，将模式参数换为 `--scope`。该模式固定桌面 `ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4`，在测试目录中准备第二趟旅行。请求观察器只记录交换路径和 HTTP 状态。通过桌面管理页切换选择、显式改绑、恢复和撤销，用隔离控制面设置单项写入或回执查询权限。
+沿用上述 Windows 隔离管理页、通用 APK 和 API 35 模拟器，将模式参数换为 `--scope`。移动 `e2f5405` 的此项验收固定桌面 `ef4fddbcca1d6fc6aee6c4e1449c6a265238aeb4`。当前脚本使用下节的新版桌面，在测试目录中准备第二趟旅行。请求观察器只记录交换路径和 HTTP 状态。通过桌面管理页切换选择、显式改绑、恢复和撤销，用隔离控制面设置单项写入或回执查询权限。
 
 `pnpm check:contracts` 会核验移动仓的范围候选包和五组摘要。`python3 scripts/check-p1-snapshot-native.py --serial emulator-5580 --project "$project"` 使用生成 APK 的实际原生解析器和 SQLite 存储，覆盖范围、权限类型、原文投递标记和旧版迁移。
+
+### 核对授权版本与改绑后的旧请求
+
+移动宿主运行 `pnpm check:contracts` 核对 `exchange-scope-candidate.2` 的文件集合、清单与五个规范化样例。上节的原生检查使用同一 APK 验证新版范围响应，并检查旧版响应、修改版本后仍沿用旧摘要、非法版本和本机绑定错配的拒绝结果。
+
+使用 Windows 原生 Python、模拟器可达的 Windows 地址及无预置旅行的 APK 复跑。脚本从桌面固定提交 `d6bd4afc43cde2e77bb61d256ef83bdc4b65424b` 准备隔离库。
+
+```sh
+node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+  --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+  --apk "$project/android/app/build/outputs/apk/debug/app-debug.apk" --grant-version
+```
