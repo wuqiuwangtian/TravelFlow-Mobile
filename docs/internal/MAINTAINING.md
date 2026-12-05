@@ -781,3 +781,5 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 ```
 
 去掉 `--first-fork` 可用同一 APK 独立复跑默认旅行首配、管理器重开和异目标拒绝。非主分支模式使用第二趟虚构旅行的两条分支，核对领取后冷启动、误授主分支、授权纠正、离线消费原文及两条非目标分支的头版本、笔数和实付。
+
+同一分支的领取后存储故障可用上节命令复跑，将 `--first-fork` 分别替换为 `--claim-save retry` 和 `--claim-save restart`。桌面夹具在领取已提交时暂缓返回；脚本将隔离 APK 的 `no_backup` 目录临时设为只读，再放行响应，使 Android 首次保存已领取凭据失败。脚本恢复原目录权限，分别通过正常页面重试保存或强停后重开。桌面日志只记录路径和状态码。

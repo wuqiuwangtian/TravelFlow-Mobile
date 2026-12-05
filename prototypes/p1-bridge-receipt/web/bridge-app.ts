@@ -2322,7 +2322,7 @@ async function init(): Promise<void> {
       if (claim.sas) {
         pendingSas = claim.sas;
         claimAttempted = true;
-        pairStatus.textContent = showRecoveredClaim(claim) || "上次领取结果待核实，请继续确认";
+        pairStatus.textContent = showRecoveredClaim(claim) || "上次领取结果待核实，请继续确认；若凭据已领取但尚未保存就关闭了应用，请重新配对";
         updateClaimControls();
       }
     }
@@ -2345,6 +2345,7 @@ void init();
 interface RecoveredClaim {
   sas?: string;
   hasToken?: boolean;
+  needsTokenSave?: boolean;
   trip?: ManagerTrip;
   sourceDeviceId?: string;
   scopeCheck?: ForegroundSyncResult["scopeCheck"];
@@ -2403,6 +2404,11 @@ function scheduleGrantCheck() {
 
 function showRecoveredClaim(claim: RecoveredClaim, reason?: string): string {
   if (!claim.hasToken) return "";
+  if (claim.needsTokenSave) {
+    awaitingAuthorization = false;
+    pairStatus.dataset.state = "retry-credential-save";
+    return "凭据已领取，但尚未保存。请保持应用打开，恢复存储后重试保存；若已关闭应用，请从桌面获取新资料重新配对。";
+  }
   if (currentTripState?.initialized && !claim.scopeCheck && reason !== "HTTP_403_exchange_not_authorized") {
     return reason ? `新凭据已领取，请继续保存连接 (${reason})` : "新凭据已领取，请继续保存连接";
   }
@@ -2432,7 +2438,7 @@ function updateClaimControls(): void {
   pairCancel.disabled = !active;
   pairCancel.textContent = claimAttempted ? "重新开始配对" : "取消配对";
   pairConfirm.disabled = !pendingSas;
-  pairConfirm.textContent = awaitingAuthorization ? "重新核对桌面授权" : "核对码一致，确认配对";
+  pairConfirm.textContent = pairStatus.dataset.state === "retry-credential-save" ? "重试保存凭据" : awaitingAuthorization ? "重新核对桌面授权" : "核对码一致，确认配对";
 }
 
 async function loadRuntimeLedger(): Promise<void> {

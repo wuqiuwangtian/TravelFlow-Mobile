@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync, copyFileSync, symlinkSync } from "node:fs";
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -20,15 +20,17 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" }, "claim-save": { type: "string" } } });
 const { serial, bind } = values;
+const claimSave = values["claim-save"];
+assert.ok(claimSave === undefined || ["retry", "restart"].includes(claimSave));
 assert.equal(serial, "emulator-5580");
 assertIsolatedAvd(serial);
 const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
 const snapshot = values.snapshot || values["snapshot-upgrade"];
-assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"]].filter(Boolean).length <= 1);
+assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"], claimSave].filter(Boolean).length <= 1);
 const ref = "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
@@ -136,10 +138,10 @@ async function run() {
 
   const environment = { ...process.env };
   const dropMarker = path.join(work, "drop-claim-once");
-  if (values.repair || snapshot || values.itinerary || values.scope || values["grant-version"] || values["first-fork"]) {
+  if (values.repair || snapshot || values.itinerary || values.scope || values["grant-version"] || values["first-fork"] || claimSave) {
     const hooks = path.join(work, "observer");
     mkdirSync(hooks);
-    const fixture = values["first-fork"] ? "p1-first-pair-observer.py" : values["grant-version"] ? "p1-grant-version-fixture.py" : values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
+    const fixture = (values["first-fork"] || claimSave) ? "p1-first-pair-observer.py" : values["grant-version"] ? "p1-grant-version-fixture.py" : values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
     copyFileSync(path.join("scripts", fixture), path.join(hooks, "sitecustomize.py"));
     environment.WSLENV = [environment.WSLENV, "PYTHONPATH/w", "TRAVELFLOW_TEST_CLAIM_DROP/w"].filter(Boolean).join(":");
     environment.PYTHONPATH = native(hooks);
@@ -176,6 +178,40 @@ async function run() {
   const pending = await command("pending");
   assert.equal(sas, pending.sas);
   await command("approve", { sas });
+  const observedPaths = path.join(work, "first-pair-paths.txt");
+  const claims = () => existsSync(observedPaths) ? readFileSync(observedPaths, "utf8")
+    .trim().split(/\r?\n/).filter(line => line.startsWith("/pair/complete ")) : [];
+  if (claimSave) {
+    const hold = path.join(work, "hold-claim-response");
+    const storage = (...args) => adb(serial, ["shell", "run-as", PACKAGE, ...args]).stdout.trim();
+    const mode = storage("stat", "-c", "%a", "no_backup");
+    writeFileSync(hold, "");
+    try {
+      await cdp().tap("pair-confirm");
+      for (let i = 0; i < 150 && !claims().length; i++) await sleep(20);
+      assert.deepEqual(claims(), ["/pair/complete 200"]);
+      storage("chmod", "500", "no_backup");
+      rmSync(hold);
+      await waitText("pair-confirm", "重试保存凭据");
+      assert.equal((await ledger()).initialized, false);
+    } finally {
+      storage("chmod", mode, "no_backup");
+      rmSync(hold, { force: true });
+    }
+    if (claimSave === "restart") {
+      await cold();
+      await waitText("pair-status", "重新配对");
+      assert.equal((await ledger()).initialized, false);
+      assert.deepEqual(claims(), ["/pair/complete 200"]);
+      await cdp().tap("pair-confirm");
+      await waitText("pair-status", "token_already_delivered");
+      assert.ok((await text("pair-status")).includes("重新开始配对"));
+      assert.equal((await ledger()).initialized, false);
+      assert.deepEqual(claims(), ["/pair/complete 200", "/pair/complete 409"]);
+      console.log(JSON.stringify({ claimSave, apkSha, ref, claims: claims(), initialized: false }));
+      return;
+    }
+  }
   await cdp().tap("pair-confirm");
   let initialScopeRequests;
   if (!oldBuild) {
@@ -202,6 +238,13 @@ async function run() {
   assert.notEqual(source, pending.deviceId);
   assert.equal(opened.expenseCount, 0);
 
+  if (claimSave) {
+    await cold();
+    assert.equal((await ledger()).branchId, trip.branch_id);
+    assert.deepEqual(claims(), ["/pair/complete 200"]);
+    console.log(JSON.stringify({ claimSave, apkSha, ref, claims: claims(), boundBranch: trip.branch_id }));
+    return;
+  }
   if (values["first-fork"]) {
     await checkFirstFork({ cdp, cold, ledger, text, waitText, command, save, airplane, second, work,
       initial, main, first, display, trip, opened, ref, apkSha, source, sql, rejectedDifferentTrip });

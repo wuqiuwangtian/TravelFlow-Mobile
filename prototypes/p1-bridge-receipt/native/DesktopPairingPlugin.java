@@ -294,12 +294,18 @@ public class DesktopPairingPlugin extends Plugin {
 
     @PluginMethod public void recoverClaim(PluginCall call) {
         execute(call, () -> {
-            JSONObject claim = readClaim();
+            // A failed first save leaves only the pre-claim request on disk.
+            // Its token-bearing in-memory successor is authoritative for this session.
+            JSONObject claim = pending != null && pending.has("material")
+                    && pending.getJSONObject("peer").has("token") ? pending : readClaim();
             JSObject result = new JSObject();
             if (claim != null) {
+                boolean memoryOnlyToken = claim == pending && !claim.optBoolean("tokenSaved");
                 pending = claim;
                 result.put("sas", claim.getJSONObject("complete").getString("sas_code"));
-                result.put("hasToken", claim.getJSONObject("peer").has("token"));
+                boolean hasToken = claim.getJSONObject("peer").has("token");
+                result.put("hasToken", hasToken);
+                result.put("needsTokenSave", hasToken && memoryOnlyToken);
                 result.put("trip", claim.getJSONObject("material").getJSONObject("trip"));
                 result.put("sourceDeviceId", claim.has("sourceDeviceId") ? claim.getString("sourceDeviceId")
                         : OfflineTripLedgerStore.businessSource(getContext()));
