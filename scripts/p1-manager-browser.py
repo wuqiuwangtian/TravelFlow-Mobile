@@ -143,7 +143,7 @@ class ManagerPage:
             page.locator("#sync-trip-select").select_option(request["travel"])
             page.locator("#sync-branch-select").select_option(request["branch"])
             page.locator("#sync-apply-target").click()
-            expect(card.locator("[data-authorize-target]")).to_have_attribute("data-authorize-target", request["travel"] + ":" + request["branch"])
+            expect(page.locator("#sync-trip")).to_contain_text("旅行 " + request["travel"] + " · 分支 " + request["branch"])
             return self.status()
         if action in ("rebind", "update-current"):
             if action == "rebind":

@@ -55,7 +55,6 @@ export async function checkGrantVersion({ cdp, command, cold, airplane, save, sq
   assert.equal(bQueue.length, 1);
   assert.equal(bQueue[0][1], "unsent");
 
-  await command("grant", { source });
   await command("grant-snapshot");
   await command("itinerary-permission", { allow: true });
   await scope();

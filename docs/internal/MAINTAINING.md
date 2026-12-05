@@ -769,3 +769,15 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
   --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
   --apk "$project/android/app/build/outputs/apk/debug/app-debug.apk" --grant-version
 ```
+
+### 首次配对到非主分支
+
+沿用上节的 Windows 原生 Python、网卡地址、桌面固定提交和未预置旅行的 APK。独立安装时手机先保存待授权凭据，桌面根据手机显示的业务来源 ID 授权。资料中的五个旅行字段保持原格式。分支名称来自通过摘要和身份核对的授权响应。
+
+```sh
+node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+  --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+  --apk "$project/android/app/build/outputs/apk/debug/app-debug.apk" --first-fork
+```
+
+去掉 `--first-fork` 可用同一 APK 独立复跑默认旅行首配、管理器重开和异目标拒绝。非主分支模式使用第二趟虚构旅行的两条分支，核对领取后冷启动、误授主分支、授权纠正、离线消费原文及两条非目标分支的头版本、笔数和实付。

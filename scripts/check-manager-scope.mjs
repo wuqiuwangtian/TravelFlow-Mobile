@@ -7,7 +7,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export async function checkManagerScope({ cdp, command, cold, airplane, save, sql, ledger, waitText,
-  source, initial, work, ref, apkSha, trip, deviceId }) {
+  source, initial, work, ref, apkSha, trip, deviceId, initialScopeRequests }) {
   const file = path.join(work, "scope-audit.txt");
   const trace = () => existsSync(file) ? readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean) : [];
   const cut = path.join(work, "truncate-scope");
@@ -50,12 +50,12 @@ export async function checkManagerScope({ cdp, command, cold, airplane, save, sq
     return records.length;
   }
   const audit = {};
-  await scope();
-  await statusHas("exchange_not_authorized");
-  audit.ungranted = onlyScope(0, "paired but ungranted");
+  // First pairing now checks the scope before the initial ledger can open.
+  assert.ok(initialScopeRequests.includes("/exchange/scope 403"));
+  assert.ok(initialScopeRequests.every(line => line.startsWith("/exchange/scope ")));
+  audit.ungranted = initialScopeRequests.length;
   const second = await command("seed-second-trip");
   const other = { travel: second.travel_id, branch: second.main_branch_id };
-  await command("grant", { source });
   await command("grant-snapshot");
   await scope();
   await waitText("trip-summary", "合计 ¥86.35");

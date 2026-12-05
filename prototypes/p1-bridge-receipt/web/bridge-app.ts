@@ -369,6 +369,7 @@ interface OfflineTripOutboxItem {
 }
 
 interface ManagerTrip {
+  branch_title?: string;
   title: string;
   dataset_id: string;
   travel_id: string;
@@ -485,6 +486,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 let offlineSourceDevice = "";
 let managerPairing = false;
 let ledgerTitle = "";
+let ledgerBranchTitle = "";
 let currentTripState: OfflineTripLedgerState | null = null;
 let tripSaveInFlight = false;
 let tripDraftOperationId: string | null = null;
@@ -1911,12 +1913,14 @@ const foregroundSync = createForegroundSync({
 });
 
 function wakeLedgerSync() {
+  scheduleGrantCheck();
   void foregroundSync.wake();
   void snapshotSync.wake();
   void itinerarySync.wake();
 }
 
 function stopLedgerTimers() {
+  clearTimeout(grantTimer);
   foregroundSync.cancelTimer();
   snapshotSync.cancelTimer();
   itinerarySync.cancelTimer();
@@ -2025,7 +2029,7 @@ function renderOfflineTripLedger(state: OfflineTripLedgerState): void {
   const baselineSource = state.baselineSource ?? OFFLINE_BASELINE_SOURCE;
 
   tripMetaEl.textContent =
-    `${ledgerTitle ? ledgerTitle + " · 旅行" : "虚构旅行"} ${travelId} · 分支 ${branchId} · 头版本 ${headRevisionId} · 起始基线 ${state.revisions[0]?.revision_id ?? OFFLINE_INITIAL_REVISION_ID}（来源：${baselineSource}）`;
+    `${ledgerTitle ? ledgerTitle + " · 旅行" : "虚构旅行"} ${travelId} · 分支 ${ledgerBranchTitle ? ledgerBranchTitle + " · " : ""}${branchId} · 头版本 ${headRevisionId} · 起始基线 ${state.revisions[0]?.revision_id ?? OFFLINE_INITIAL_REVISION_ID}（来源：${baselineSource}）`;
   if (snapshot) {
     const differingAmounts = rows.filter(({ local, remote }) =>
       local && remote && local.amount_cents !== remote.amount_cents).length;
@@ -2318,7 +2322,7 @@ async function init(): Promise<void> {
       if (claim.sas) {
         pendingSas = claim.sas;
         claimAttempted = true;
-        pairStatus.textContent = claim.hasToken ? "新凭据已领取，请继续确认以完成本机保存" : "上次领取结果待核实，请继续确认";
+        pairStatus.textContent = showRecoveredClaim(claim) || "上次领取结果待核实，请继续确认";
         updateClaimControls();
       }
     }
@@ -2338,6 +2342,14 @@ async function init(): Promise<void> {
 
 void init();
 
+interface RecoveredClaim {
+  sas?: string;
+  hasToken?: boolean;
+  trip?: ManagerTrip;
+  sourceDeviceId?: string;
+  scopeCheck?: ForegroundSyncResult["scopeCheck"];
+}
+
 const pairing = registerPlugin<{
   syncForeground(): Promise<ForegroundSyncResult>;
   refreshExpenseSnapshot(): Promise<ForegroundSyncResult>;
@@ -2347,7 +2359,7 @@ const pairing = registerPlugin<{
   confirmPatch(): Promise<{ alreadyConfirmed: boolean }>;
   preview(data: { display: string }): Promise<{ trip: ManagerTrip; sourceDeviceId: string }>;
   begin(data: { display: string; runtime?: boolean }): Promise<{ sas: string }>;
-  recoverClaim(): Promise<{ sas?: string; hasToken?: boolean }>;
+  recoverClaim(): Promise<RecoveredClaim>;
   cancelPairing(): Promise<void>;
   confirm(): Promise<void>;
   exchangeExpense(data: { operationId: string; lookup: boolean }): Promise<{ revision: string; replayed: boolean }>;
@@ -2371,6 +2383,46 @@ patchConfirm.classList.toggle("hidden", !manualSyncFixture);
 let hasPatchReceipt = false;
 let pendingSas = "";
 let claimAttempted = false;
+let awaitingAuthorization = false;
+let pairingBusy = false;
+let grantTimer: ReturnType<typeof setTimeout> | undefined;
+
+function tripReviewText(trip: ManagerTrip) {
+  const branch = trip.branch_title ? trip.branch_title + " · " : "";
+  return `${trip.title} · 旅行 ${trip.travel_id} · 分支 ${branch}${trip.branch_id} · 数据集 ${trip.dataset_id} · 当前版本 ${trip.current_revision_id}`;
+}
+
+function scheduleGrantCheck() {
+  clearTimeout(grantTimer);
+  if (awaitingAuthorization && !pagePaused && !document.hidden && navigator.onLine) {
+    grantTimer = setTimeout(() => {
+      if (awaitingAuthorization && !pagePaused && !document.hidden && navigator.onLine) void finishPairing();
+    }, 5000);
+  }
+}
+
+function showRecoveredClaim(claim: RecoveredClaim, reason?: string): string {
+  if (!claim.hasToken) return "";
+  if (currentTripState?.initialized && !claim.scopeCheck && reason !== "HTTP_403_exchange_not_authorized") {
+    return reason ? `新凭据已领取，请继续保存连接 (${reason})` : "新凭据已领取，请继续保存连接";
+  }
+  awaitingAuthorization = true;
+  if (claim.trip) {
+    pairTripReview.textContent = tripReviewText(claim.trip);
+    pairTripReview.classList.remove("hidden");
+  }
+  pairSourceId.textContent = claim.sourceDeviceId || offlineSourceDevice;
+  pairSource.classList.remove("hidden");
+  const mismatch = reason === "exchange_scope_mismatch" || claim.scopeCheck?.state === "mismatch";
+  pairStatus.dataset.state = mismatch ? "scope-mismatch" : "awaiting-authorization";
+  if (mismatch) {
+    const target = [claim.scopeCheck?.travelTitle, claim.scopeCheck?.branchTitle].filter(Boolean).join(" · ");
+    return `桌面授权的目标${target ? "（" + target + "）" : ""}与核对资料不一致。请在桌面改为上方旅行、分支及本机业务来源 ID。原账本和待发记录已保留。`;
+  }
+  if (reason && reason !== "HTTP_403_exchange_not_authorized")
+    return `新凭据已领取，暂时无法核对桌面授权（${reason}）。本机将重新核对。`;
+  return "凭据已领取，等待桌面授权。请在桌面为上方旅行、分支填写本机业务来源 ID。";
+}
 
 function updateClaimControls(): void {
   const active = managerPairing && !!pendingSas;
@@ -2380,12 +2432,19 @@ function updateClaimControls(): void {
   pairCancel.disabled = !active;
   pairCancel.textContent = claimAttempted ? "重新开始配对" : "取消配对";
   pairConfirm.disabled = !pendingSas;
+  pairConfirm.textContent = awaitingAuthorization ? "重新核对桌面授权" : "核对码一致，确认配对";
 }
 
 async function loadRuntimeLedger(): Promise<void> {
   const ledger = await bridge.openRuntimeLedger();
   offlineSourceDevice = ledger.sourceDeviceId;
   ledgerTitle = ledger.trip?.title ?? "";
+  ledgerBranchTitle = ledger.trip?.branch_title ?? "";
+  if (ledger.trip) {
+    pairTripReview.textContent = tripReviewText(ledger.trip);
+    pairTripReview.classList.remove("hidden");
+    pairStatus.dataset.state = "bound";
+  }
   pairSourceId.textContent = ledger.sourceDeviceId;
   pairSource.classList.toggle("hidden", !ledger.initialized || !ledger.sourceDeviceId);
   renderOfflineTripLedger(ledger);
@@ -2395,6 +2454,9 @@ function clearReview(): void {
   reviewedDisplay = "";
   pendingSas = "";
   claimAttempted = false;
+  awaitingAuthorization = false;
+  clearTimeout(grantTimer);
+  delete pairStatus.dataset.state;
   pairTripReview.textContent = "";
   pairTripReview.classList.add("hidden");
   pairConfirm.disabled = true;
@@ -2402,15 +2464,17 @@ function clearReview(): void {
 }
 
 displayInfo.addEventListener("input", () => {
-  if (!managerPairing) return;
+  if (!managerPairing || pendingSas) return;
   clearReview();
   pairStatus.textContent = "";
 });
 
 async function pairingAction(action: () => Promise<string>) {
+  if (pairingBusy) return;
+  pairingBusy = true;
   pairCancel.disabled = displayInfo.disabled = pairPreview.disabled = true;
   patchPull.disabled = patchConfirm.disabled = pairBegin.disabled = pairConfirm.disabled = pairRead.disabled = true;
-  pairStatus.textContent = "连接中…";
+  if (!awaitingAuthorization) pairStatus.textContent = "连接中…";
   try {
     pairStatus.textContent = await action();
   } catch (error) {
@@ -2432,6 +2496,8 @@ async function pairingAction(action: () => Promise<string>) {
     pairStatus.textContent = (messages[code] ?? (managerPairing && claimAttempted ? "配对尚未完成，请继续确认；若请求已过期，请使用新的配对资料" : "连接失败")) + " (" + code + ")"
       + (pendingSas ? " · 核对码 " + pendingSas : "");
   } finally {
+    pairingBusy = false;
+    scheduleGrantCheck();
     updateClaimControls();
     pairBegin.disabled = managerPairing && (!reviewedDisplay || !!pendingSas);
     patchPull.disabled = pairRead.disabled = false;
@@ -2444,7 +2510,7 @@ pairPreview.onclick = () => pairingAction(async () => {
   const display = displayInfo.value.trim();
   const { trip } = await pairing.preview({ display });
   reviewedDisplay = display;
-  pairTripReview.textContent = `${trip.title} · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id} · 当前版本 ${trip.current_revision_id}`;
+  pairTripReview.textContent = tripReviewText(trip);
   pairTripReview.classList.remove("hidden");
   return "请与桌面管理页核对旅行";
 });
@@ -2465,22 +2531,35 @@ pairCancel.onclick = () => pairingAction(async () => {
   await pairing.cancelPairing();
   const attempted = claimAttempted;
   clearReview();
+  if (managerPairing) await loadRuntimeLedger();
   return attempted ? "请从桌面生成新配对资料，再次核对旅行" : "已取消配对";
 });
-pairConfirm.onclick = () => pairingAction(async () => {
-  claimAttempted = managerPairing;
-  await pairing.confirm();
-  if (managerPairing) {
-    await loadRuntimeLedger();
-    clearReview();
-  }
-  foregroundSync.paired();
-  snapshotSync.paired();
-  itinerarySync.paired();
-  hasPatchReceipt = false;
-  pendingSas = "";
-  return managerPairing ? "配对已完成，请在桌面授权旅行" : "配对已完成";
-});
+function finishPairing() {
+  return pairingAction(async () => {
+    claimAttempted = managerPairing;
+    try {
+      await pairing.confirm();
+    } catch (error) {
+      if (managerPairing) {
+        const claim = await pairing.recoverClaim();
+        const message = showRecoveredClaim(claim, (error as {code?: string}).code);
+        if (message) return message;
+      }
+      throw error;
+    }
+    if (managerPairing) {
+      clearReview();
+      await loadRuntimeLedger();
+    }
+    foregroundSync.paired();
+    snapshotSync.paired();
+    itinerarySync.paired();
+    hasPatchReceipt = false;
+    pendingSas = "";
+    return managerPairing ? "配对已完成" : "配对已完成";
+  });
+}
+pairConfirm.onclick = finishPairing;
 pairRead.onclick = () => pairingAction(async () => {
   const { trip } = await pairing.readTrip();
   return trip.title + " · " + trip.travel_id + " · 样例消费 ¥" + formatCentsToYuan(trip.sample_expense_amount_cents);

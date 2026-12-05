@@ -5,7 +5,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
-export async function checkItinerarySnapshot({ cdp, command, cold, airplane, save, sql, ledger, waitText, source, initial, work, ref, apkSha }) {
+export async function checkItinerarySnapshot({ cdp, command, cold, airplane, save, sql, ledger, waitText, initial, work, ref, apkSha }) {
   const vectors = JSON.parse(readFileSync("vendor/contracts/itinerary-day-snapshot-candidate/normative-vectors.json", "utf8")).scenarios;
   const go = id => cdp().tap(id);
   const wait = (expression, label) => waitForCondition(cdp(), expression, label, 65000);
@@ -21,7 +21,6 @@ export async function checkItinerarySnapshot({ cdp, command, cold, airplane, sav
   }))`);
   const bytes = () => createHash("sha256").update(sql("SELECT hex(body) FROM itinerary_snapshot WHERE id=1")).digest("hex");
   const raw = () => sql("SELECT hex(o.raw_command_json),hex(w.raw_command_json),w.intent_sha256 FROM outbox o JOIN outbox_wire w ON o.seq=w.outbox_seq ORDER BY o.seq");
-  await command("grant", { source });
   await command("grant-snapshot");
   await waitText("trip-summary", "合计 ¥86.35");
   await trip();

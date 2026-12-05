@@ -300,6 +300,10 @@ public class DesktopPairingPlugin extends Plugin {
                 pending = claim;
                 result.put("sas", claim.getJSONObject("complete").getString("sas_code"));
                 result.put("hasToken", claim.getJSONObject("peer").has("token"));
+                result.put("trip", claim.getJSONObject("material").getJSONObject("trip"));
+                result.put("sourceDeviceId", claim.has("sourceDeviceId") ? claim.getString("sourceDeviceId")
+                        : OfflineTripLedgerStore.businessSource(getContext()));
+                if (claim.has("scopeCheck")) result.put("scopeCheck", claim.getJSONObject("scopeCheck"));
             }
             return result;
         });
@@ -358,8 +362,8 @@ public class DesktopPairingPlugin extends Plugin {
                     .put("device_id", device).put("sas_code", sas));
             JSObject result = new JSObject();
             if (manager) {
-                pending.put("material", info);
                 result = displayTrip(info);
+                pending.put("material", info).put("sourceDeviceId", result.getString("sourceDeviceId"));
             }
             result.put("sas", sas);
             return result;
@@ -390,18 +394,30 @@ public class DesktopPairingPlugin extends Plugin {
                     !reply.getString("device_token").matches("[A-Za-z0-9_-]{43}")) throw new Failure("invalid_credential");
                 peer.put("token", reply.getString("device_token"));
             }
-            if (info != null) writeAtomic(claimFile(), encrypt(pending));
             if (info == null) save(peer);
             else {
-                JSONObject trip = info.getJSONObject("trip");
-                JSONObject remote = request(peer, "/trip/fictional", null, true).getJSONObject("trip");
-                // This endpoint identifies the fixture's travel and branch; its head is static. The
-                // current baseline comes from the reviewed manager bundle, including on re-pair.
-                if (!Boolean.TRUE.equals(remote.opt("fictional_only")) || !trip.getString("travel_id").equals(remote.opt("travel_id"))
-                        || !trip.getString("branch_id").equals(remote.opt("main_branch_id"))) throw new Failure("trip_scope_conflict");
+                // Do not consume the one-shot credential again after a cold start or a corrected grant.
+                if (!pending.optBoolean("tokenSaved")) {
+                    pending.put("tokenSaved", true);
+                    try { writeAtomic(claimFile(), encrypt(pending)); }
+                    catch (Exception e) { pending.remove("tokenSaved"); throw e; }
+                }
+                String source = OfflineTripLedgerStore.businessSource(getContext());
+                if (pending.has("sourceDeviceId") && !source.equals(pending.getString("sourceDeviceId")))
+                    throw new Failure("exchange_scope_mismatch");
+                JSONObject reviewed = info.getJSONObject("trip");
+                JSONObject trip = new JSONObject(reviewed.toString());
+                // An established same-target manager binding was already checked in checkManagerScope().
+                // Re-pair replaces its rotated credential and preserves its offline ledger and display names.
+                JSONObject bound = OfflineTripLedgerStore.managerTrip(ledgerDir());
+                if (bound == null) {
+                    JSONObject granted = firstGrant(peer, reviewed, source);
+                    trip.put("title", granted.getString("travel_title")).put("branch_title", granted.getString("branch_title"));
+                } else if (bound.has("branch_title")) {
+                    trip.put("branch_title", bound.getString("branch_title"));
+                }
                 peer.put("manager", true);
-                OfflineTripLedgerStore.bindManager(ledgerDir(), trip,
-                        OfflineTripLedgerStore.businessSource(getContext()), encrypt(peer));
+                OfflineTripLedgerStore.bindManager(ledgerDir(), trip, source, encrypt(peer));
                 claimFile().delete();
             }
             lastPatchQuery = null;
@@ -418,19 +434,50 @@ public class DesktopPairingPlugin extends Plugin {
             return result;
         });
     }
+    private JSONObject fetchScope(JSONObject peer) throws Exception {
+        String raw = requestText(peer, "/exchange/scope", null, true, 32768, null);
+        try { return ExchangeScope.parse(raw, peer.getString("device")); }
+        catch (IllegalArgumentException invalid) {
+            throw new ScopeFailure("scope_device_mismatch".equals(invalid.getMessage()) ? "scope_device_mismatch" : "invalid_exchange_scope");
+        }
+    }
+
+    private JSONObject firstGrant(JSONObject peer, JSONObject trip, String source) throws Exception {
+        JSONObject report = new JSONObject();
+        try {
+            JSONObject scope = fetchScope(peer);
+            report.put("travelTitle", scope.getString("travel_title")).put("branchTitle", scope.getString("branch_title"));
+            if (!source.equals(scope.getString("source_device_id"))) throw new ScopeFailure("exchange_scope_mismatch");
+            for (String field : new String[]{"dataset_id", "travel_id", "branch_id"})
+                if (!trip.getString(field).equals(scope.getString(field))) throw new ScopeFailure("exchange_scope_mismatch");
+            return scope;
+        } catch (Exception e) {
+            String code = syncError(e);
+            report.put("state", code.endsWith("_mismatch") ? "mismatch" : "waiting").put("reason", code);
+            if (!report.toString().equals(pending.optString("scopeCheck"))) {
+                pending.put("scopeCheck", report);
+                writeAtomic(claimFile(), encrypt(pending));
+            }
+            throw new ScopeFailure(code);
+        }
+    }
+
     private String requireScope(JSONObject peer, String permission) throws ScopeFailure {
         // The historical seed-only harness uses the older exchange contract. The manager flag is
         // inside the saved encrypted credential; callers cannot turn this check off on a binding.
         if (!peer.optBoolean("manager")) {
             // A normal unseeded APK upgraded from the file-backed prototype must fail closed too.
-            try (InputStream fixture = getContext().getAssets().open("public/offline-trip-seed.json")) { return LEGACY_FIXTURE; }
+            try (InputStream fixture = getContext().getAssets().open("public/offline-trip-seed.json")) {
+                // The generic APK packages the JSON literal null; only a generated seed is an object.
+                if (fixture.read() == '{') return LEGACY_FIXTURE;
+                throw new ScopeFailure("manager_binding_required");
+            }
             catch (IOException absent) { throw new ScopeFailure("manager_binding_required"); }
         }
         scopeReport = new JSObject();
         String code;
         try {
-            String raw = requestText(peer, "/exchange/scope", null, true, 32768, null);
-            JSONObject scope = ExchangeScope.parse(raw, peer.getString("device"));
+            JSONObject scope = fetchScope(peer);
             scopeReport.put("travelTitle", scope.getString("travel_title"));
             scopeReport.put("branchTitle", scope.getString("branch_title"));
             if (!OfflineTripLedgerStore.matchesExchangeScope(ledgerDir(), scope)) {

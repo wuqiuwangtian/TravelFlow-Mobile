@@ -20,7 +20,7 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
     return (await ledger()).desktopSnapshot;
   };
   assert.deepEqual([initial.expenseCount, initial.paidCents], [1, 8635]);
-  await command("grant", { source });
+  if (upgrade) await command("grant", { source });
   const assertReadPaused = () => {
     const trace = readFileSync(path.join(work, "paths.log"), "utf8").trim().split(/\r?\n/);
     assert.ok(trace.includes("/exchange/scope 200"));

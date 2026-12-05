@@ -256,6 +256,16 @@ final class OfflineTripLedgerStore {
                 baseline, local == null ? "desktop manager" : local.getString("baseline_source"), trip, source, credential);
     }
 
+    static JSONObject managerTrip(File dir) throws Exception {
+        if (!new File(dir, "store.db").isFile()) return null;
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            if (db.getVersion() < 4) return null;
+            try (Cursor row = db.rawQuery("SELECT trip_json FROM manager_binding WHERE id=1", null)) {
+                return row.moveToFirst() ? new JSONObject(row.getString(0)) : null;
+            }
+        }
+    }
+
     static byte[] managerCredential(File dir) {
         if (!new File(dir, "store.db").isFile()) return null;
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
