@@ -783,3 +783,17 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 去掉 `--first-fork` 可用同一 APK 独立复跑默认旅行首配、管理器重开和异目标拒绝。非主分支模式使用第二趟虚构旅行的两条分支，核对领取后冷启动、误授主分支、授权纠正、离线消费原文及两条非目标分支的头版本、笔数和实付。
 
 同一分支的领取后存储故障可用上节命令复跑，将 `--first-fork` 分别替换为 `--claim-save retry` 和 `--claim-save restart`。桌面夹具在领取已提交时暂缓返回；脚本将隔离 APK 的 `no_backup` 目录临时设为只读，再放行响应，使 Android 首次保存已领取凭据失败。脚本恢复原目录权限，分别通过正常页面重试保存或强停后重开。桌面日志只记录路径和状态码。
+
+### Windows 旅行页面更正手机新增的消费
+
+使用移动 `6e46434` 已验 APK（SHA-256 `4ea9c27ef1395486765e07d21dd0f54b43690d3ec367226693bd28bb18c95230`）。将桌面 `87ef3a5dd716e69d369fe08bbbadbdec3931335f` 导出到 Windows 盘上的独立目录；下例中 `WIN_PROJECT`、`WIN_PY` 均为 WSL 可访问的路径。先在该目录用 Windows 原生 Python、uv、Node 和 pnpm 准备桌面应用，再运行联验。
+
+```sh
+git -C ../TravelFlow-AI archive 87ef3a5dd716e69d369fe08bbbadbdec3931335f | tar -x -C "$WIN_PROJECT"
+(cd "$WIN_PROJECT" && "$WIN_PY" -X utf8 -m desktop prepare)
+node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+  --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+  --apk "$EXISTING_APK" --travel-page "$WIN_PROJECT"
+```
+
+脚本核对 APK 摘要及桌面源码，然后用独立管理目录建立两趟虚构旅行。更正金额通过 Edge 中的管理页直达链接和旅行页面的“保存更正”完成。更正前手机断网，用于读取桌面尚未投递的队列行。重开时重新启动管理器、同步服务和旅行应用，再从旅行页读金额，从隔离 SQLite 读回执和队列。

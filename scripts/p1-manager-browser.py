@@ -6,7 +6,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -59,6 +59,73 @@ class ManagerPage:
                     pin=self.page.locator("#sync-cert").inner_text(), expenseCount=int(match[1]),
                     paidCents=int(match[2]), head=match[3], devices=devices, grants=grants, grantScopes=scopes, pid=self.pid)
 
+    def travel_page(self, request):
+        page = self.page
+        database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+        expect(page.locator("#sync-db")).to_have_text(str(database))
+        page.locator("#sync-use-trip-db").click()
+        expect(page.locator("#preview-db")).to_have_text(str(database))
+        expect(page.locator("#profile")).to_have_value("application-qa")
+        expect(page.locator("#preview-ready")).to_have_text("已准备就绪")
+        page.locator("#confirm").check()
+        page.locator("#start").click()
+        trip = None
+        try:
+            expect(page.locator("#runtime-state")).to_have_text("旅行助手运行正常", timeout=120000)
+            expect(page.locator("#actual-db")).to_have_text(str(database))
+            link = page.locator("#sync-open-trip")
+            expect(link).to_contain_text("杭州两日游 / 西溪备选")
+            with page.expect_popup() as popup:
+                link.click()
+            trip = popup.value
+            trip.wait_for_url("**/chat/*")
+            location = urlsplit(trip.url)
+            assert location.path == "/chat/" + request["travel"]
+            assert parse_qs(location.query) == {"branch": [request["branch"]]}
+            trip.get_by_text("消费明细、图片凭证与退款报销", exact=True).click()
+            ledger = trip.get_by_role("region", name="旅行记账", exact=True)
+            details = ledger.get_by_text("消费明细（2 笔）", exact=True)
+            details.click()
+            row = ledger.get_by_role("list", name="消费明细").get_by_role("listitem").filter(
+                has=trip.get_by_text(request["title"], exact=True))
+            total = ledger.locator(".trip-ledger-summary [aria-live=polite]")
+            if request["action"] == "travel-page-edit":
+                expect(row.get_by_text("¥" + request["before"], exact=True)).to_be_visible()
+                expect(total).to_have_text("¥59.23")
+                row.get_by_role("button", name="更正" + request["title"], exact=True).click()
+                form = row.get_by_role("form", name="更正消费")
+                amount = form.get_by_label("实际金额（元，全团）")
+                expect(amount).to_have_value(request["before"])
+                amount.fill(request["amount"])
+                form.get_by_role("button", name="保存更正").click()
+                expect(form).to_have_count(0)
+            expect(row.get_by_text("¥" + request["amount"], exact=True)).to_be_visible()
+            expect(total).to_have_text("¥63.50")
+            return dict(travel=request["travel"], branch=request["branch"], title=request["title"],
+                        amount=row.get_by_text("¥" + request["amount"], exact=True).inner_text(),
+                        summary=total.inner_text(), expenseCount=ledger.get_by_role("listitem").count())
+        finally:
+            if trip:
+                trip.close()
+            if page.locator("#stop").is_enabled():
+                page.locator("#stop").click()
+                expect(page.locator("#runtime-state")).to_have_text("尚未启动或已停止", timeout=90000)
+
+    def travel_page_receipts(self, request):
+        database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+        key = (request["travel"], request["branch"], request["entity"], request["operation"])
+        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            count = db.execute("SELECT COUNT(*) FROM exchange_operation_receipts WHERE session_id=? "
+                               "AND branch_id=? AND entity_id=? AND operation_id=?", key).fetchone()[0]
+            patches = db.execute("SELECT operation_id, delivery_state, confirmed_mobile_revision_id "
+                                 "FROM exchange_outbound_operations WHERE session_id=? AND branch_id=? "
+                                 "AND entity_id=? AND origin_operation_id=? ORDER BY operation_id", key).fetchall()
+            pending = db.execute("SELECT COUNT(*) FROM exchange_outbound_operations "
+                                 "WHERE delivery_state != 'confirmed'").fetchone()[0]
+        return dict(createReceipts=count, patches=[dict(row) for row in patches], pending=pending)
+
     def run(self, request):
         action = request["action"]
         page = self.page
@@ -67,6 +134,10 @@ class ManagerPage:
             page.locator("#sync-bind-host").fill(request["bind"])
             page.locator("#sync-port").fill(str(request.get("port", 0)))
             return self.start_service()
+        if action in ("travel-page-read", "travel-page-edit"):
+            return self.travel_page(request)
+        if action == "travel-page-receipts":
+            return self.travel_page_receipts(request)
         if action == "restart":
             before = self.status()
             self.stop()
