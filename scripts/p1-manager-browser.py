@@ -1,4 +1,5 @@
 """Drive the pinned Windows management page in an isolated Edge profile for the Android test."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ class ManagerPage:
         self.page = browser.new_page()
         self.page.set_default_timeout(45000)
         self.record = None
+        self.source_db = None
         if folder.exists() and any(folder.iterdir()):
             raise ValueError("Expected an empty test manager directory")
 
@@ -61,14 +63,17 @@ class ManagerPage:
 
     def travel_page(self, request):
         page = self.page
-        database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+        database = self.source_db or self.folder / "lan-sync" / "trip" / "travel.sqlite"
         expect(page.locator("#sync-db")).to_have_text(str(database))
-        page.locator("#sync-use-trip-db").click()
-        expect(page.locator("#preview-db")).to_have_text(str(database))
-        expect(page.locator("#profile")).to_have_value("application-qa")
-        expect(page.locator("#preview-ready")).to_have_text("已准备就绪")
-        page.locator("#confirm").check()
-        page.locator("#start").click()
+        if self.source_db:
+            expect(page.locator("#profile")).to_have_value("application")
+        else:
+            page.locator("#sync-use-trip-db").click()
+            expect(page.locator("#preview-db")).to_have_text(str(database))
+            expect(page.locator("#profile")).to_have_value("application-qa")
+            expect(page.locator("#preview-ready")).to_have_text("已准备就绪")
+            page.locator("#confirm").check()
+            page.locator("#start").click()
         trip = None
         try:
             expect(page.locator("#runtime-state")).to_have_text("旅行助手运行正常", timeout=120000)
@@ -107,12 +112,12 @@ class ManagerPage:
         finally:
             if trip:
                 trip.close()
-            if page.locator("#stop").is_enabled():
+            if not self.source_db and page.locator("#stop").is_enabled():
                 page.locator("#stop").click()
                 expect(page.locator("#runtime-state")).to_have_text("尚未启动或已停止", timeout=90000)
 
     def travel_page_receipts(self, request):
-        database = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+        database = self.source_db or self.folder / "lan-sync" / "trip" / "travel.sqlite"
         key = (request["travel"], request["branch"], request["entity"], request["operation"])
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
             db.row_factory = sqlite3.Row
@@ -126,9 +131,112 @@ class ManagerPage:
                                  "WHERE delivery_state != 'confirmed'").fetchone()[0]
         return dict(createReceipts=count, patches=[dict(row) for row in patches], pending=pending)
 
+    def open_source_app(self, reopen=False):
+        page = self.page
+        fields = {"profile": "application", "env-file": str(self.source_db.with_suffix(".env")),
+                  "database": str(self.source_db)}
+        if reopen:
+            for key, value in fields.items():
+                expect(page.locator("#" + key)).to_have_value(value)
+        else:
+            page.locator("#profile").select_option(fields["profile"])
+            page.locator("#env-file").fill(fields["env-file"])
+            page.locator("#database").fill(fields["database"])
+        page.locator("#inspect").click()
+        expect(page.locator("#preview-db")).to_have_text(fields["database"])
+        expect(page.locator("#preview-env")).to_have_text(fields["env-file"])
+        expect(page.locator("#preview-ready")).to_have_text("已准备就绪")
+        page.locator("#confirm").check()
+        page.locator("#start").click()
+        expect(page.locator("#runtime-state")).to_have_text("旅行助手运行正常", timeout=120000)
+        expect(page.locator("#actual-db")).to_have_text(fields["database"])
+        expect(page.locator("#sync-runtime-db")).to_have_text(fields["database"])
+
+    def start_source(self, request):
+        from desktop.backup import verify_backup
+        from p1_source_fixture import seed, audit
+
+        self.open()
+        self.source_db = self.folder / "fictional-source" / "normal.sqlite"
+        fixture = seed(self.source_db)
+        with self.source_db.with_suffix(".env").open("x", encoding="utf-8") as stream:
+            # Offline fixture values allow the app to construct its graph for version updates.
+            stream.write("LLM_API_KEY=offline-fixture\nLLM_BASE_URL=http://127.0.0.1:1/v1\n"
+                         "SEARCH_PROVIDER=searxng\nSEARXNG_BASE_URL=http://127.0.0.1:1\nAMAP_API_KEY=\n")
+        self.open_source_app()
+        page = self.page
+        expect(page.locator("#sync-runtime-db-status")).to_contain_text("未启用同步")
+        second = fixture["second"]
+        page.locator("#sync-enable-trip-select").select_option(second["travel_id"])
+        page.locator("#sync-enable-branch-select").select_option(second["fork_branch_id"])
+        backup_dir = self.source_db.parent / "before-sync"
+        page.locator("#sync-enable-backup-dir").fill(str(backup_dir))
+        page.locator("#sync-preview-source").click()
+        expect(page.locator("#sync-prev-db")).to_have_text(str(self.source_db))
+        expect(page.locator("#sync-prev-target")).to_contain_text("杭州两日游 / 西溪备选")
+        expect(page.locator("#sync-prev-target")).to_contain_text(second["fork_branch_id"])
+        expect(page.locator("#sync-prev-backup")).to_contain_text(str(backup_dir))
+        expect(page.locator("#sync-prev-status")).to_contain_text("未启用同步")
+        page.locator("#sync-enable-confirm").check()
+        page.locator("#sync-enable-submit").click()
+        expect(page.locator("#sync-source-mode")).to_have_text("旅行助手原库（已显式启用同步）", timeout=60000)
+        expect(page.locator("#sync-backup-path")).to_contain_text(str(backup_dir))
+        backup = verify_backup(backup_dir)
+        expect(page.locator("#sync-backup-path")).to_contain_text(backup["sha256"][:12])
+        page.locator("#sync-bind-host").fill(request["bind"])
+        page.locator("#sync-port").fill(str(request.get("port", 0)))
+        status = self.start_service()
+        branches = audit(self.source_db)["branches"]
+        return dict(**status, second=second, first=branches["first"], main=branches["main"],
+                    backup={"sha256": backup["sha256"], "size": backup["size"]})
+
+    def restart_source(self):
+        old = self.status()
+        self.stop()
+        self.open()
+        assert self.pid != old["pid"]
+        self.open_source_app(reopen=True)
+        expect(self.page.locator("#sync-source-mode")).to_contain_text("旅行助手原库")
+        expect(self.page.locator("#sync-db")).to_have_text(str(self.source_db))
+        current = self.start_service()
+        assert all(current[k] == old[k] for k in ("host", "port", "pin", "head"))
+        return current
+
+    def switch_isolated(self):
+        page = self.page
+        page.locator("#sync-stop").click()
+        expect(page.locator("#sync-state")).to_contain_text("同步服务已停止")
+        page.locator("#sync-switch-isolated").click()
+        expect(page.locator("#sync-source-mode")).to_have_text("隔离测试旅行（北京三日游）")
+        status = self.start_service()
+        expect(page.locator("#sync-db")).to_have_text(str(self.folder / "lan-sync" / "trip" / "travel.sqlite"))
+        expect(page.locator("#actual-db")).to_have_text(str(self.source_db))
+        return status
+
+    def source_audit(self):
+        from p1_source_fixture import audit
+
+        def summary(db):
+            rows = audit(db)
+            digest = hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False,
+                                               separators=(",", ":")).encode("utf-8")).hexdigest()
+            return dict(sha256=digest, branches=rows["branches"],
+                        receipts=len(rows["receipts"]), outbound=len(rows["outbound"]))
+
+        isolated = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+        return dict(source=summary(self.source_db), isolated=summary(isolated) if isolated.is_file() else None)
+
     def run(self, request):
         action = request["action"]
         page = self.page
+        if action == "start-source":
+            return self.start_source(request)
+        if action == "restart-source":
+            return self.restart_source()
+        if action == "switch-isolated":
+            return self.switch_isolated()
+        if action == "source-audit":
+            return self.source_audit()
         if action == "start":
             self.open()
             page.locator("#sync-bind-host").fill(request["bind"])

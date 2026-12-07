@@ -797,3 +797,17 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 ```
 
 脚本核对 APK 摘要及桌面源码，然后用独立管理目录建立两趟虚构旅行。更正金额通过 Edge 中的管理页直达链接和旅行页面的“保存更正”完成。更正前手机断网，用于读取桌面尚未投递的队列行。重开时重新启动管理器、同步服务和旅行应用，再从旅行页读金额，从隔离 SQLite 读回执和队列。
+
+### Windows 普通应用原库与 Android 往返
+
+沿用上节的 Windows 环境和现有 APK。将 `WIN_PROJECT` 指向 Windows 盘上新的空目录。脚本使用独立管理配置和两份临时虚构库。
+
+```sh
+git -C ../TravelFlow-AI archive 0c9ccac6f5984c07e99b2b8c54dae8dedfcbeba3 | tar -x -C "$WIN_PROJECT"
+(cd "$WIN_PROJECT" && "$WIN_PY" -X utf8 -m desktop prepare)
+node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+  --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+  --apk "$EXISTING_APK" --source-page "$WIN_PROJECT"
+```
+
+脚本从管理页预览普通应用正在使用的原库并启用非主分支同步。手机记账后，桌面旅行页更正金额；两端重开后核对手机、旅行页、管理页与 SQLite。最后通过管理页切回隔离库，从同一台手机发起范围查询，比较切源前后原库及隔离库的实读记录。

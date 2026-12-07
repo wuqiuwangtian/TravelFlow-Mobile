@@ -20,9 +20,10 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" }, "claim-save": { type: "string" }, "travel-page": { type: "string" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" }, "claim-save": { type: "string" }, "travel-page": { type: "string" }, "source-page": { type: "string" } } });
 const { serial, bind } = values;
-const travelPage = values["travel-page"];
+const sourcePage = values["source-page"];
+const travelPage = sourcePage || values["travel-page"];
 const firstFork = values["first-fork"] || Boolean(travelPage);
 const claimSave = values["claim-save"];
 assert.ok(claimSave === undefined || ["retry", "restart"].includes(claimSave));
@@ -32,8 +33,8 @@ const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
 const snapshot = values.snapshot || values["snapshot-upgrade"];
-assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"], travelPage, claimSave].filter(Boolean).length <= 1);
-const ref = travelPage ? "87ef3a5dd716e69d369fe08bbbadbdec3931335f" : "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
+assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"], values["travel-page"], sourcePage, claimSave].filter(Boolean).length <= 1);
+const ref = sourcePage ? "0c9ccac6f5984c07e99b2b8c54dae8dedfcbeba3" : travelPage ? "87ef3a5dd716e69d369fe08bbbadbdec3931335f" : "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
 const native = file => capture("wslpath", ["-w", file]);
@@ -165,9 +166,10 @@ async function run() {
     { cwd: travelPage || desktop, env: environment, stdio: ["pipe", "pipe", "inherit"] });
   exited = once(manager, "exit");
   replies = createInterface({ input: manager.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
-  const first = await command("start", { bind, port: 0 });
-  let second, main;
-  if (firstFork) {
+  const started = await command(sourcePage ? "start-source" : "start", { bind, port: 0 });
+  const first = sourcePage ? started.first : started;
+  let { second, main } = started;
+  if (firstFork && !sourcePage) {
     second = await command("seed-second-trip");
     main = await command("select-target", { travel: second.travel_id, branch: second.main_branch_id });
     await command("select-target", { travel: second.travel_id, branch: second.fork_branch_id });
@@ -236,7 +238,12 @@ async function run() {
     const businessSource = (await text("pair-source-id")).trim();
     assert.ok(businessSource && businessSource !== pending.deviceId);
     if (values.scope) initialScopeRequests = readFileSync(path.join(work, "scope-audit.txt"), "utf8").trim().split(/\r?\n/);
-    if (firstFork) {
+    if (sourcePage) {
+      assert.equal(trip.branch_id, second.fork_branch_id);
+      assert.notEqual(trip.dataset_id, "p3-d1-handoff-dataset");
+      await command("grant", { source: businessSource });
+      await command("grant-snapshot");
+    } else if (firstFork) {
       await grantFirstFork({ cdp, pairState, cold, ledger, text, command, second, source: businessSource, trip, work });
     } else {
       await command("grant", { source: businessSource });
@@ -261,7 +268,7 @@ async function run() {
   }
   if (firstFork) {
     await checkFirstFork({ cdp, cold, ledger, text, waitText, command, save, airplane, second, work,
-      initial, main, first, display, trip, opened, ref, apkSha, source, sql, rejectedDifferentTrip, travelPage: Boolean(travelPage) });
+      initial, main, first, display, trip, opened, ref, apkSha, source, sql, rejectedDifferentTrip, travelPage: Boolean(travelPage), sourcePage: Boolean(sourcePage) });
     return;
   }
   if (values["grant-version"]) {
