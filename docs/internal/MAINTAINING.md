@@ -811,3 +811,26 @@ node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
 ```
 
 脚本从管理页预览普通应用正在使用的原库并启用非主分支同步。手机记账后，桌面旅行页更正金额；两端重开后核对手机、旅行页、管理页与 SQLite。最后通过管理页切回隔离库，从同一台手机发起范围查询，比较切源前后原库及隔离库的实读记录。
+
+### 新增消费祖先追加候选评审
+
+在移动仓用仓库锁定依赖运行。摘要检查包含固定文件集合、规范化字节、长标识符和 V15 输入边界。其余检查复验移动现有的回执查询、写锁、中断恢复及前台重试。
+
+```sh
+node scripts/check-contracts.mjs
+node scripts/check-p1-expense-create-v020-candidate.mjs
+node scripts/check-p1-store.mjs
+node scripts/check-p1-create-boundaries.mjs
+node scripts/check-p1-desktop-expense-create.mjs
+node scripts/check-foreground-sync.mjs
+```
+
+桌面侧独立归档复跑，使用 Python 3.11 或以上。命令在临时目录运行参考执行器及单测，使用虚构 SQLite 库。
+
+```sh
+review_dir=$(mktemp -d)
+git -C ../TravelFlow-AI archive 0e68f27923fd4b522f1c96d49b06f3d7a8681eb8 desktop contracts | tar -xf - -C "$review_dir"
+(cd "$review_dir" &&
+  python3 -m desktop.expense_create_v020_candidate --contract-bundle contracts/expense-create-v0.2.0-candidate.1 &&
+  python3 -m unittest desktop.tests.test_expense_create_v020_candidate -v)
+```

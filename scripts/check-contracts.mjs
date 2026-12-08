@@ -91,3 +91,6 @@ verifyReadOnlyCandidate("itinerary-day-snapshot-candidate", "66c4aa5e95493d96453
 verifyReadOnlyCandidate("exchange-scope-candidate", "c75de7d848dfa217ea66806fda2f2f5074e7fc419b59d32493311aecb1b119e2", "exchange_scope");
 // Desktop d6bd4afc43cde2e77bb61d256ef83bdc4b65424b.
 verifyReadOnlyCandidate("exchange-scope-candidate.2", "60a15d2d1014a57de72832bc1334c3e01d507b5e73f3197f3ff447458debb32d", "exchange_scope");
+
+// Desktop 0e68f27923fd4b522f1c96d49b06f3d7a8681eb8.
+verifyExpenseSnapshot("expense-create-v0.2.0-candidate.1", "5a77d31742264ce3450c0a47839c504b685dbe9bc69dfed069e6440e2d88981e");
