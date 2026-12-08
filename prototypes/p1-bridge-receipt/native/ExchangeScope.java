@@ -30,7 +30,7 @@ final class ExchangeScope {
         JSONObject scope;
         try {
             Map<String, Object> envelope = OfflineTripLedgerStore.parseSnapshotEnvelope(rawResponse);
-            require(envelope.size() == 6 && Boolean.TRUE.equals(envelope.get("ok"))
+            require(envelope.size() == (envelope.containsKey("capabilities") ? 7 : 6) && Boolean.TRUE.equals(envelope.get("ok"))
                     && "travelflow.exchange-scope-candidate".equals(envelope.get("contract_id"))
                     && VERSION.equals(envelope.get("contract_version"))
                     && envelope.containsKey("shared_contract_version") && envelope.get("shared_contract_version") == null
@@ -47,6 +47,16 @@ final class ExchangeScope {
             JSONObject permissions = scope.getJSONObject("permissions");
             require(permissions.length() == FLAGS.length);
             for (String flag : FLAGS) require(permissions.get(flag) instanceof Boolean);
+            if (envelope.containsKey("capabilities")) {
+                require(envelope.get("capabilities") instanceof Map);
+                Map<?, ?> capabilities = (Map<?, ?>) envelope.get("capabilities");
+                Object versions = capabilities.get("expense_create_versions");
+                require(versions instanceof java.util.List
+                        && "X-Exchange-Expense-Create-Version".equals(capabilities.get("expense_create_version_header"))
+                        && Long.valueOf(131072).equals(capabilities.get("max_raw_body_bytes"))
+                        && Long.valueOf(65536).equals(capabilities.get("max_canonical_bytes")));
+                scope.put("expense_create_v020", ((java.util.List<?>) versions).contains(OfflineTripLedgerStore.CANDIDATE_VERSION));
+            }
         } catch (Exception e) { throw new IllegalArgumentException(INVALID, e); }
         if (!scope.getString("paired_device_id").equals(pairedDeviceId))
             throw new IllegalArgumentException("scope_device_mismatch");

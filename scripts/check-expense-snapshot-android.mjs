@@ -48,7 +48,7 @@ export async function checkExpenseSnapshot({ cdp, command, cold, airplane, save,
   assert.ok(bytes);
   if (upgrade) {
     await upgrade();
-    assert.equal(sql("PRAGMA user_version"), "7");
+    assert.equal(sql("PRAGMA user_version"), "8");
     assert.equal(wire(), bytes);
     assert.equal((await ledger()).outbox[0].operation_id, pending.operation_id);
   } else {

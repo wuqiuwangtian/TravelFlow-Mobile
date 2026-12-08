@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, existsSync, readdirSync, readFileSync, rmSync, 
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { checkCreateV020 } from "./check-create-v020-android.mjs";
 import { checkFirstFork, grantFirstFork } from "./check-first-fork-android.mjs";
 import { checkGrantVersion } from "./check-grant-version-android.mjs";
 import { checkManagerScope } from "./check-manager-scope.mjs";
@@ -20,9 +21,12 @@ import { adb, assertIsolatedAvd, buildApk, forceStopAndReopen, getAirplaneMode, 
   PACKAGE, setAirplaneMode, setInputValue, waitForCondition } from "./check-p1-offline-entry-android.mjs";
 
 const { values } = parseArgs({ options: { serial: { type: "string" }, "desktop-repo": { type: "string" },
-  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" }, "claim-save": { type: "string" }, "travel-page": { type: "string" }, "source-page": { type: "string" } } });
+  "desktop-python": { type: "string" }, bind: { type: "string" }, apk: { type: "string" }, repair: { type: "boolean" }, snapshot: { type: "boolean" }, "snapshot-upgrade": { type: "boolean" }, itinerary: { type: "boolean" }, scope: { type: "boolean" }, "grant-version": { type: "boolean" }, "first-fork": { type: "boolean" }, "claim-save": { type: "string" }, "travel-page": { type: "string" }, "source-page": { type: "string" }, "create-v020": { type: "string" }, "create-scenario": { type: "string" } } });
 const { serial, bind } = values;
-const sourcePage = values["source-page"];
+const candidate = values["create-v020"];
+const candidateScenario = values["create-scenario"];
+assert.equal(Boolean(candidate), ["ordered", "disabled", "blocked"].includes(candidateScenario));
+const sourcePage = candidate || values["source-page"];
 const travelPage = sourcePage || values["travel-page"];
 const firstFork = values["first-fork"] || Boolean(travelPage);
 const claimSave = values["claim-save"];
@@ -33,8 +37,8 @@ const cdpPort = 19245;
 assert.ok(!adb(serial, ["forward", "--list"]).stdout.split(/\s+/).includes("tcp:" + cdpPort));
 assert.ok(isIPv4(bind));
 const snapshot = values.snapshot || values["snapshot-upgrade"];
-assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"], values["travel-page"], sourcePage, claimSave].filter(Boolean).length <= 1);
-const ref = sourcePage ? "0c9ccac6f5984c07e99b2b8c54dae8dedfcbeba3" : travelPage ? "87ef3a5dd716e69d369fe08bbbadbdec3931335f" : "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
+assert.ok([snapshot, values.itinerary, values.repair, values.scope, values["grant-version"], values["first-fork"], values["travel-page"], values["source-page"], candidate, claimSave].filter(Boolean).length <= 1);
+const ref = candidate ? "be650a4b65cd125fcfbf0be943ff3172c81204a0" : sourcePage ? "0c9ccac6f5984c07e99b2b8c54dae8dedfcbeba3" : travelPage ? "87ef3a5dd716e69d369fe08bbbadbdec3931335f" : "d6bd4afc43cde2e77bb61d256ef83bdc4b65424b";
 const python = path.resolve(values["desktop-python"]);
 const capture = (exe, args, options) => execFileSync(exe, args, { encoding: "utf8", timeout: 60000, ...options }).trim();
 const native = file => capture("wslpath", ["-w", file]);
@@ -112,7 +116,7 @@ async function run() {
   capture("git", ["-C", values["desktop-repo"], "archive", "-o", archive, ref, "desktop", "backend", "frontend"]);
   capture("tar", ["-xf", archive, "-C", desktop]);
   if (travelPage) {
-    assert.ok(values.apk, "Use the existing accepted mobile APK for the travel-page run");
+    if (!candidate) assert.ok(values.apk, "Use the existing accepted mobile APK for the travel-page run");
     // The Windows application needs its prepared Next build and native dependencies.
     // Verify the source it runs against the same archive as the isolated sync server.
     for (const relative of readdirSync(desktop, { recursive: true, withFileTypes: true })) {
@@ -132,7 +136,7 @@ async function run() {
   ].join("\n"), apk]));
   assert.equal(seed, null, "Runtime APK must not contain a preconfigured travel scope");
   const apkSha = hash(readFileSync(apk));
-  if (travelPage) assert.equal(apkSha, "4ea9c27ef1395486765e07d21dd0f54b43690d3ec367226693bd28bb18c95230");
+  if (travelPage && !candidate) assert.equal(apkSha, "4ea9c27ef1395486765e07d21dd0f54b43690d3ec367226693bd28bb18c95230");
   if (values["snapshot-upgrade"]) {
     const oldSource = mkdtempSync(path.join(tmpdir(), "travel-snapshot-old-"));
     try {
@@ -156,7 +160,7 @@ async function run() {
   if (values.repair || snapshot || values.itinerary || values.scope || values["grant-version"] || firstFork || claimSave) {
     const hooks = path.join(work, "observer");
     mkdirSync(hooks);
-    const fixture = (firstFork || claimSave) ? "p1-first-pair-observer.py" : values["grant-version"] ? "p1-grant-version-fixture.py" : values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
+    const fixture = candidate ? "p1-create-v020-observer.py" : (firstFork || claimSave) ? "p1-first-pair-observer.py" : values["grant-version"] ? "p1-grant-version-fixture.py" : values.scope ? "p1-scope-network-fixture.py" : values.itinerary ? "p1-itinerary-network-fixture.py" : snapshot ? "p1-snapshot-network-fixture.py" : "p1-drop-claim-fixture.py";
     copyFileSync(path.join("scripts", fixture), path.join(hooks, "sitecustomize.py"));
     environment.WSLENV = [environment.WSLENV, "PYTHONPATH/w", "TRAVELFLOW_TEST_CLAIM_DROP/w"].filter(Boolean).join(":");
     environment.PYTHONPATH = native(hooks);
@@ -242,7 +246,7 @@ async function run() {
       assert.equal(trip.branch_id, second.fork_branch_id);
       assert.notEqual(trip.dataset_id, "p3-d1-handoff-dataset");
       await command("grant", { source: businessSource });
-      await command("grant-snapshot");
+      if (!candidate) await command("grant-snapshot");
     } else if (firstFork) {
       await grantFirstFork({ cdp, pairState, cold, ledger, text, command, second, source: businessSource, trip, work });
     } else {
@@ -264,6 +268,16 @@ async function run() {
     assert.equal((await ledger()).branchId, trip.branch_id);
     assert.deepEqual(claims(), ["/pair/complete 200"]);
     console.log(JSON.stringify({ claimSave, apkSha, ref, claims: claims(), boundBranch: trip.branch_id }));
+    return;
+  }
+  if (candidate) {
+    const stopMobile = async () => {
+      // Close sockets while the virtual link can still deliver their teardown.
+      adb(serial, ["shell", "am", "force-stop", PACKAGE]);
+      await sleep(1000);
+    };
+    await checkCreateV020({ scenario: candidateScenario, cold, ledger, waitText, command, save, airplane, stopMobile,
+      trip, work, ref, apkSha, sql });
     return;
   }
   if (firstFork) {
@@ -376,11 +390,22 @@ async function run() {
   }
 }
 
+let runError;
 try {
   await run();
+} catch (error) {
+  runError = error;
+  throw error;
 } finally {
+  if (candidate && installed) {
+    adb(serial, ["shell", "am", "force-stop", PACKAGE], { allowFailure: true });
+  }
   if (manager && manager.exitCode === null && manager.signalCode === null) {
-    try { if (!driverFailed) await command("close"); } finally {
+    try { if (!driverFailed) await command("close"); }
+    catch (error) {
+      runError ??= error;
+      console.error(error.message);
+    } finally {
       manager.stdin.end();
       await exited;
     }
@@ -393,5 +418,9 @@ try {
   }
   if (oldBuild) rmSync(oldBuild.tempRoot, { recursive: true, force: true });
   if (built) rmSync(built.tempRoot, { recursive: true, force: true });
+  if (runError) {
+    console.error("Temporary Windows fixture retained for diagnostics:", work);
+    throw runError;
+  }
   rmSync(work, { recursive: true, force: true });
 }

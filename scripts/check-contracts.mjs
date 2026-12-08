@@ -94,3 +94,5 @@ verifyReadOnlyCandidate("exchange-scope-candidate.2", "60a15d2d1014a57de72832bc1
 
 // Desktop 0e68f27923fd4b522f1c96d49b06f3d7a8681eb8.
 verifyExpenseSnapshot("expense-create-v0.2.0-candidate.1", "5a77d31742264ce3450c0a47839c504b685dbe9bc69dfed069e6440e2d88981e");
+// Desktop be650a4b65cd125fcfbf0be943ff3172c81204a0.
+verifyExpenseSnapshot("expense-create-v0.2.0-candidate.2", "c78a0f2d9ffe3928c47ba32379761fffdc71939571d7f9daeec707cf8dd6e019");

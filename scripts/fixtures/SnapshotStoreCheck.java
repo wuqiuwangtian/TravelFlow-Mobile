@@ -176,29 +176,42 @@ public final class SnapshotStoreCheck {
         check("1|1|1".equals(sql(dir, "SELECT (SELECT count(*) FROM receipts)||'|'||(SELECT count(*) FROM expenses)||'|'||"
                 + "(SELECT count(*) FROM outbox WHERE delivery_state='pending_send')")), "unexpected financial writes");
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN pinned_contract_version");
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN applied_onto_revision_id");
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN awaiting_desktop_revision");
             db.execSQL("ALTER TABLE outbox_wire DROP COLUMN possibly_sent");
+            db.execSQL("CREATE TRIGGER advance_create_confirmation AFTER UPDATE OF delivery_state ON outbox "
+                    + "WHEN NEW.delivery_state='confirmed' AND OLD.delivery_state!='confirmed' BEGIN "
+                    + "UPDATE branch_head SET synced_desktop_revision_id=NEW.desktop_revision_id WHERE id=1; END");
             db.setVersion(6);
         }
         OfflineTripLedgerStore.ensureInitialized(dir, trip.getString("dataset_id"), trip.getString("travel_id"),
                 trip.getString("branch_id"), trip.getString("current_revision_id"), "fixture");
         check(OfflineTripLedgerStore.firstDeliveryBytes(dir, op) == null, "pre-upgrade frozen command is uncertain");
-        check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "legacy wire on v7 upgrade");
+        check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "legacy wire on v8 upgrade");
+        check("0.1.0".equals(sql(dir, "SELECT pinned_contract_version FROM outbox_wire")), "legacy wire version on upgrade");
         // v6 adds only the itinerary cache table. Recreate the v5 schema around a
         // real expense snapshot and a frozen pending command, then reopen normally.
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN pinned_contract_version");
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN applied_onto_revision_id");
+            db.execSQL("ALTER TABLE outbox_wire DROP COLUMN awaiting_desktop_revision");
             db.execSQL("ALTER TABLE outbox_wire DROP COLUMN possibly_sent");
+            db.execSQL("CREATE TRIGGER advance_create_confirmation AFTER UPDATE OF delivery_state ON outbox "
+                    + "WHEN NEW.delivery_state='confirmed' AND OLD.delivery_state!='confirmed' BEGIN "
+                    + "UPDATE branch_head SET synced_desktop_revision_id=NEW.desktop_revision_id WHERE id=1; END");
             db.execSQL("DROP TABLE itinerary_snapshot");
             db.setVersion(5);
         }
         OfflineTripLedgerStore.ensureInitialized(dir, trip.getString("dataset_id"), trip.getString("travel_id"),
                 trip.getString("branch_id"), trip.getString("current_revision_id"), "fixture");
         JSONObject migrated = OfflineTripLedgerStore.inspectLedger(dir);
-        check("7".equals(sql(dir, "PRAGMA user_version")), "migration version");
+        check("8".equals(sql(dir, "PRAGMA user_version")), "migration version");
         check(migrated.isNull("itinerarySnapshot"), "unexpected itinerary on upgrade");
         check(hash.equals(migrated.getJSONObject("desktopSnapshot").getString("snapshot_sha256")), "expense cache on upgrade");
         check(local.equals(migrated.getJSONArray("outbox").toString()), "pending command on upgrade");
         check(Arrays.equals(originalWire, OfflineTripLedgerStore.deliveryBytes(dir, op, false)), "wire on upgrade");
-        System.out.println("v5/v6 cache and pending wire preserved after v7 migration");
+        System.out.println("v5/v6 cache and pending wire preserved after v8 migration");
         System.out.println("ES01–08 verified, ES09 rejected; first wire baseline, pending receipt dedup, duplicate refresh and five rollback cases passed");
     }
 }

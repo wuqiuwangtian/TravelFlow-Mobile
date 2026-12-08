@@ -9,7 +9,8 @@ import {
 
 const bundle = new URL("../vendor/contracts/expense-create-v0.2.0-candidate.1/", import.meta.url);
 const load = name => JSON.parse(readFileSync(new URL(name, bundle), "utf8"));
-const corpus = load("canonical-digests.json");
+const candidate2 = new URL("../vendor/contracts/expense-create-v0.2.0-candidate.2/", import.meta.url);
+const corpus = JSON.parse(readFileSync(new URL("canonical-digests.json", candidate2)));
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 function webFingerprint(raw, channel) {
@@ -20,25 +21,31 @@ function webFingerprint(raw, channel) {
   return { canonical_json, canonical_utf8_hex: bytes.toString("hex"), sha256: sha256(bytes) };
 }
 
-const actualDigests = new Map();
-for (const sample of corpus.cases) {
-  const raw = Buffer.from(sample.raw_json, "utf8");
-  const host = fingerprintIntent(raw, sample.channel);
-  const web = webFingerprint(raw, sample.channel);
-  for (const field of ["canonical_json", "canonical_utf8_hex", "sha256"]) {
-    assert.equal(host[field], sample[field], `host ${sample.id} ${field}`);
-    assert.equal(web[field], sample[field], `web ${sample.id} ${field}`);
+function checkCorpus(corpus) {
+  assert.equal(corpus.cases.length, 10);
+  const actualDigests = new Map();
+  for (const sample of corpus.cases) {
+    const raw = Buffer.from(sample.raw_json, "utf8");
+    const host = fingerprintIntent(raw, sample.channel);
+    const web = webFingerprint(raw, sample.channel);
+    for (const field of ["canonical_json", "canonical_utf8_hex", "sha256"]) {
+      assert.equal(host[field], sample[field], `host ${sample.id} ${field}`);
+      assert.equal(web[field], sample[field], `web ${sample.id} ${field}`);
+    }
+    actualDigests.set(sample.id, host.sha256);
+    console.log(sample.id, sample.channel, Buffer.byteLength(web.canonical_json), host.sha256);
   }
-  actualDigests.set(sample.id, host.sha256);
-  console.log(sample.id, sample.channel, Buffer.byteLength(web.canonical_json), host.sha256);
+  for (const { relation, ids } of corpus.relations) {
+    const digests = ids.map(id => {
+      assert.ok(actualDigests.has(id), id);
+      return actualDigests.get(id);
+    });
+    assert.equal(new Set(digests).size, relation === "same" ? 1 : ids.length, ids.join(", "));
+  }
 }
-for (const { relation, ids } of corpus.relations) {
-  const digests = ids.map(id => {
-    assert.ok(actualDigests.has(id), id);
-    return actualDigests.get(id);
-  });
-  assert.equal(new Set(digests).size, relation === "same" ? 1 : ids.length, ids.join(", "));
-}
+
+checkCorpus(load("canonical-digests.json"));
+checkCorpus(corpus);
 
 const scenario = load("normative-vectors.json").scenarios.find(s => s.id.startsWith("V15_"));
 for (const step of scenario.steps.filter(s => s.padding_spaces)) {
@@ -64,7 +71,9 @@ const createParams = {
   title: longCreate.payload.title, notes: longCreate.payload.notes,
   amountCents: longCreate.payload.amount_cents, category: longCreate.payload.category,
 };
-assert.deepEqual(buildOfflineExpenseCreateIntent({ ...createParams, expectedRevisionId: "a".repeat(128) }).operation, longCreate.operation);
-assert.throws(() => buildOfflineExpenseCreateIntent(createParams), /Invalid expectedRevisionId/);
-assert.throws(() => buildOfflineReceiptLookupIntent(common(longQuery.operation)), /Invalid operationId/);
-console.log("Offline TS builders reject C07 and C09 identifiers at the existing 128-unit limit.");
+assert.deepEqual(buildOfflineExpenseCreateIntent(createParams), longCreate);
+assert.deepEqual(buildOfflineReceiptLookupIntent(common(longQuery.operation)), longQuery);
+const unicodeMax = "𠀀".repeat(256);
+assert.equal(buildOfflineReceiptLookupIntent({ ...common(longQuery.operation), operationId: unicodeMax }).operation.operation_id, unicodeMax);
+assert.throws(() => buildOfflineReceiptLookupIntent({ ...common(longQuery.operation), operationId: unicodeMax + "a" }), /Invalid operationId/);
+console.log("Candidate.2 builders accept the long identifiers, including 256 scalars / 1024 bytes.");

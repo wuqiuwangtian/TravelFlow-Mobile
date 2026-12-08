@@ -36,7 +36,7 @@ export async function checkPendingUpgrade({ ctx, before, inspect, sql, phone, re
   assert.equal(desktopAfterCommit.receipts.length, before.receipts.length + 1);
 
   await upgrade();
-  assert.equal(sql("PRAGMA user_version"), "7");
+  assert.equal(sql("PRAGMA user_version"), "8");
   assert.equal(localRows(), localBytes);
   const migrated = await phone("inspect()");
   assert.deepEqual([migrated.expenseCount, migrated.totalCents, migrated.outboxCount, migrated.headRevisionId],
@@ -45,6 +45,7 @@ export async function checkPendingUpgrade({ ctx, before, inspect, sql, phone, re
   const expectedWires = items.map(item => [item.seq, Buffer.from(item.raw_command_json).toString("hex").toUpperCase(),
     item.expected_revision_id, item.intent_sha256].join("|")).join("\n");
   assert.equal(wireRows(), expectedWires);
+  assert.equal(sql("SELECT pinned_contract_version FROM outbox_wire ORDER BY outbox_seq"), "0.1.0\n0.1.0");
   const query = item => Buffer.from(JSON.stringify(item.receipt_query));
   const reply = handoff("lookup", query(first));
   assert.equal(reply.receipt.intent_sha256, first.intent_sha256);
@@ -78,7 +79,7 @@ export async function checkPendingUpgrade({ ctx, before, inspect, sql, phone, re
     `${second.result_revision_id}|`,
   ].join("\n"));
   assert.deepEqual(inspect(), desktopAfterCommit);
-  console.log(JSON.stringify({ upgradedFrom: "e9d303e8073efbf7631aecfd206f776b2a20eecb", schema: "2 -> 4",
+  console.log(JSON.stringify({ upgradedFrom: "e9d303e8073efbf7631aecfd206f776b2a20eecb", schema: "2 -> 8",
     frozenRawSha256: items.map(item => createHash("sha256").update(item.raw_command_json).digest("hex")),
     wireIntentDigests: items.map(item => item.intent_sha256), desktopRevision: final.syncedDesktopRevisionId,
     secondResponse: rejected.error, mobileCents: final.totalCents, pending: final.outboxCount,

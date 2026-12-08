@@ -7,6 +7,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -34,13 +35,30 @@ class ManagerPage:
     def stop(self):
         if self.record:
             self.page.goto("about:blank")
-            close_console(self.folder)
+            for attempt in range(3):
+                try:
+                    close_console(self.folder)
+                    break
+                except RuntimeError as error:
+                    if attempt == 2 or "同步服务停服尚未完成" not in str(error):
+                        raise
+                    time.sleep(1)
             self.record = None
 
     def start_service(self):
         self.page.locator("#sync-start").click()
         expect(self.page.locator("#sync-state")).to_contain_text("同步服务运行中", timeout=60000)
         return self.status()
+
+    def stop_service(self):
+        for attempt in range(3):
+            self.page.locator("#sync-stop").click()
+            try:
+                expect(self.page.locator("#sync-state")).to_contain_text("同步服务已停止", timeout=35000)
+                return
+            except AssertionError:
+                if attempt == 2 or "同步服务停服尚未完成" not in (self.page.locator("#error").text_content() or ""):
+                    raise
 
     def status(self):
         endpoint = urlsplit(self.page.locator("#sync-endpoint").inner_text())
@@ -89,14 +107,24 @@ class ManagerPage:
             assert parse_qs(location.query) == {"branch": [request["branch"]]}
             trip.get_by_text("消费明细、图片凭证与退款报销", exact=True).click()
             ledger = trip.get_by_role("region", name="旅行记账", exact=True)
-            details = ledger.get_by_text("消费明细（2 笔）", exact=True)
+            count = request.get("count", 2)
+            details = ledger.get_by_text(f"消费明细（{count} 笔）", exact=True)
+            total = ledger.locator(".trip-ledger-summary [aria-live=polite]")
+            if request["action"] == "travel-page-add":
+                ledger.get_by_role("button", name="记一笔", exact=True).click()
+                form = ledger.get_by_role("form", name="新增消费")
+                form.get_by_label("消费内容").fill(request["title"])
+                form.get_by_label("实际金额（元，全团）").fill(request["amount"])
+                form.get_by_role("button", name="保存消费").click()
+                expect(form).to_have_count(0)
+                expect(total).to_have_text(request["afterTotal"])
+                return {"summary": total.inner_text()}
             details.click()
             row = ledger.get_by_role("list", name="消费明细").get_by_role("listitem").filter(
                 has=trip.get_by_text(request["title"], exact=True))
-            total = ledger.locator(".trip-ledger-summary [aria-live=polite]")
             if request["action"] == "travel-page-edit":
                 expect(row.get_by_text("¥" + request["before"], exact=True)).to_be_visible()
-                expect(total).to_have_text("¥59.23")
+                expect(total).to_have_text(request.get("beforeTotal", "¥59.23"))
                 row.get_by_role("button", name="更正" + request["title"], exact=True).click()
                 form = row.get_by_role("form", name="更正消费")
                 amount = form.get_by_label("实际金额（元，全团）")
@@ -105,7 +133,7 @@ class ManagerPage:
                 form.get_by_role("button", name="保存更正").click()
                 expect(form).to_have_count(0)
             expect(row.get_by_text("¥" + request["amount"], exact=True)).to_be_visible()
-            expect(total).to_have_text("¥63.50")
+            expect(total).to_have_text(request.get("afterTotal", "¥63.50"))
             return dict(travel=request["travel"], branch=request["branch"], title=request["title"],
                         amount=row.get_by_text("¥" + request["amount"], exact=True).inner_text(),
                         summary=total.inner_text(), expenseCount=ledger.get_by_role("listitem").count())
@@ -233,16 +261,34 @@ class ManagerPage:
             return self.start_source(request)
         if action == "restart-source":
             return self.restart_source()
+        if action == "candidate-restart-lan":
+            previous = self.status()
+            self.stop_service()
+            current = self.start_service()
+            assert all(current[k] == previous[k] for k in ("host", "port", "pin", "head"))
+            return current
         if action == "switch-isolated":
             return self.switch_isolated()
         if action == "source-audit":
             return self.source_audit()
+        if action == "candidate-source-read":
+            from p1_source_fixture import audit
+            data = audit(self.source_db)
+            receipts = [{k: row[k] for k in ("operation_id", "entity_id", "intent_sha256", "result_version_id",
+                        "merge_mode", "base_revision_id", "applied_onto_revision_id")} for row in data["receipts"]]
+            outbound = [
+                dict({k: row[k] for k in ("operation_id", "delivery_state", "expected_revision_id",
+                     "source_revision_id", "confirmed_mobile_revision_id", "intent_sha256")},
+                     rawSha256=hashlib.sha256(row["raw_command_json"].encode("utf-8")).hexdigest())
+                for row in data["outbound"]
+            ]
+            return dict(branches=data["branches"], receipts=receipts, outbound=outbound)
         if action == "start":
             self.open()
             page.locator("#sync-bind-host").fill(request["bind"])
             page.locator("#sync-port").fill(str(request.get("port", 0)))
             return self.start_service()
-        if action in ("travel-page-read", "travel-page-edit"):
+        if action in ("travel-page-read", "travel-page-edit", "travel-page-add"):
             return self.travel_page(request)
         if action == "travel-page-receipts":
             return self.travel_page_receipts(request)

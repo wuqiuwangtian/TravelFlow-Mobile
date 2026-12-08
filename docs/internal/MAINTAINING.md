@@ -834,3 +834,21 @@ git -C ../TravelFlow-AI archive 0e68f27923fd4b522f1c96d49b06f3d7a8681eb8 desktop
   python3 -m desktop.expense_create_v020_candidate --contract-bundle contracts/expense-create-v0.2.0-candidate.1 &&
   python3 -m unittest desktop.tests.test_expense_create_v020_candidate -v)
 ```
+
+### 消费祖先追加候选二的 Windows 与 Android 联验
+
+沿用上文 Windows 原生 Python、Edge、API 35 模拟器与 WLAN 地址的配置。将 `WIN_PROJECT` 指向 Windows 盘上的新空目录。移动侧首次可省略 `--apk`，由脚本构建未预置旅行的 APK。连续复跑时通过 `--apk "$APK"` 使用同一次构建。
+
+```sh
+git -C ../TravelFlow-AI archive be650a4b65cd125fcfbf0be943ff3172c81204a0 | tar -x -C "$WIN_PROJECT"
+(cd "$WIN_PROJECT" && "$WIN_PY" -X utf8 -m desktop prepare)
+node scripts/check-contracts.mjs
+node scripts/check-p1-expense-create-v020-candidate.mjs
+for scenario in ordered disabled blocked; do
+  node scripts/check-android-manager-pairing.mjs --serial emulator-5580 \
+    --desktop-repo ../TravelFlow-AI --desktop-python "$WIN_PY" --bind "$WIN_IP" \
+    --apk "$APK" --create-v020 "$WIN_PROJECT" --create-scenario "$scenario"
+done
+```
+
+每个场景使用独立、未授权快照的临时虚构原库。测试观察器只为测试进程加入桌面已提供的候选开关，记录版本头、操作 ID 和原文字节摘要，并在指定操作的提交前或提交后中断回包。账本新增和更正通过手机正常记账入口和桌面旅行页完成。三个场景分别检查保序往返、关闭能力时仅查询旧版回执、无法保序时保留两侧待发。输出为各场景的账本、版本、持久回执及队列实读汇总。

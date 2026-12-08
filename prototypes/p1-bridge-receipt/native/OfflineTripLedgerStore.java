@@ -28,6 +28,7 @@ import org.json.JSONObject;
 final class OfflineTripLedgerStore {
     static final String CONTRACT_ID = "travelflow.expense-create";
     static final String CONTRACT_VERSION = "0.1.0";
+    static final String CANDIDATE_VERSION = "0.2.0-candidate.2";
     static final String DELIVERY_STATE_PENDING_SEND = "pending_send";
     static final int MAX_BRANCH_EXPENSES = 2000;
     static final int MAX_CANONICAL_BYTES = 65536;
@@ -75,7 +76,7 @@ final class OfflineTripLedgerStore {
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, true)) {
             db.beginTransaction();
             try {
-                if (db.getVersion() > 7) throw new IllegalStateException("Offline ledger requires a newer app");
+                if (db.getVersion() > 8) throw new IllegalStateException("Offline ledger requires a newer app");
                 db.execSQL("CREATE TABLE IF NOT EXISTS branch_head("
                         + "id INTEGER PRIMARY KEY CHECK(id=1), "
                         + "dataset_id TEXT NOT NULL, "
@@ -183,6 +184,17 @@ final class OfflineTripLedgerStore {
                     // Older envelopes could already have been exported or sent before the app stopped.
                     db.execSQL("UPDATE outbox_wire SET possibly_sent=1");
                     db.setVersion(7);
+                }
+                if (db.getVersion() == 7) {
+                    db.execSQL("DROP TRIGGER advance_create_confirmation");
+                    db.execSQL("ALTER TABLE outbox_wire ADD COLUMN pinned_contract_version TEXT");
+                    db.execSQL("ALTER TABLE outbox_wire ADD COLUMN applied_onto_revision_id TEXT");
+                    db.execSQL("ALTER TABLE outbox_wire ADD COLUMN awaiting_desktop_revision INTEGER NOT NULL DEFAULT 0");
+                    db.execSQL("UPDATE outbox_wire SET pinned_contract_version='0.1.0' WHERE possibly_sent=1 "
+                            + "OR outbox_seq IN (SELECT seq FROM outbox WHERE delivery_state='confirmed')");
+                    db.execSQL("UPDATE branch_head SET synced_desktop_revision_id=(SELECT desktop_revision_id "
+                            + "FROM revisions WHERE parent_revision_id IS NULL) WHERE synced_desktop_revision_id IS NULL");
+                    db.setVersion(8);
                 }
                 if (trip != null) {
                     db.execSQL("INSERT OR REPLACE INTO manager_binding(id,trip_json,source_device_id,credential) VALUES(1,?,?,?)",
@@ -718,8 +730,8 @@ final class OfflineTripLedgerStore {
             scalars++;
             i += Character.charCount(cp);
         }
-        if (scalars == 0 || scalars > 128
-                || value.getBytes(StandardCharsets.UTF_8).length > 128) {
+        if (scalars == 0 || scalars > 256
+                || value.getBytes(StandardCharsets.UTF_8).length > 1024) {
             return null;
         }
         return value;
@@ -1001,6 +1013,32 @@ final class OfflineTripLedgerStore {
         return prepareDeliveryBytes(dir, operationId, lookup, false);
     }
 
+    static String pinDeliveryVersion(File dir, String op, boolean supportsCandidate) {
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.beginTransactionNonExclusive();
+            try {
+                String[] key = {op};
+                db.execSQL("UPDATE outbox_wire SET pinned_contract_version=CASE WHEN possibly_sent=1 THEN '0.1.0' ELSE ? END "
+                        + "WHERE pinned_contract_version IS NULL AND outbox_seq=(SELECT seq FROM outbox WHERE operation_id=?)",
+                        new Object[]{supportsCandidate ? CANDIDATE_VERSION : CONTRACT_VERSION, op});
+                try (Cursor row = db.rawQuery("SELECT w.pinned_contract_version FROM outbox_wire w JOIN outbox o "
+                        + "ON o.seq=w.outbox_seq WHERE o.operation_id=?", key)) {
+                    if (!row.moveToFirst()) return null;
+                    String version = row.getString(0);
+                    db.setTransactionSuccessful();
+                    return version;
+                }
+            } finally { db.endTransaction(); }
+        }
+    }
+
+    static boolean possiblySent(File dir, String op) {
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            return BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM outbox_wire w JOIN outbox o ON o.seq=w.outbox_seq "
+                    + "WHERE w.possibly_sent=1 AND o.operation_id=?", new String[]{op}) == 1;
+        }
+    }
+
     // Only for write-only grants. Compare-and-mark inside a transaction before the caller can send.
     static byte[] firstDeliveryBytes(File dir, String operationId) throws Exception {
         return prepareDeliveryBytes(dir, operationId, false, true);
@@ -1031,6 +1069,11 @@ final class OfflineTripLedgerStore {
     }
 
     static JSObject confirmDelivery(File dir, String operationId, JSONObject response) throws Exception {
+        return confirmDelivery(dir, operationId, response, CONTRACT_VERSION, false);
+    }
+
+    static JSObject confirmDelivery(File dir, String operationId, JSONObject response,
+            String requestedVersion, boolean legacyRecovery) throws Exception {
         JSONObject receipt = response.optJSONObject("receipt");
         if (!Boolean.TRUE.equals(response.opt("ok")) || !"committed".equals(response.opt("state"))
                 || receipt == null || !"expense.create".equals(receipt.opt("kind"))
@@ -1042,27 +1085,64 @@ final class OfflineTripLedgerStore {
         Object remote = receipt.opt("result_revision_id");
         if (op == null || !operationId.equals(op.opt("operation_id"))
                 || validCreateIdentifier(remote) == null) return rejected("receipt_mismatch");
+        boolean candidate = CANDIDATE_VERSION.equals(requestedVersion);
+        if (candidate ? !requestedVersion.equals(response.opt("contract_version"))
+                : response.has("contract_version") && !CONTRACT_VERSION.equals(response.opt("contract_version")))
+            return rejected("receipt_mismatch");
+        String applied = null;
+        String base = null;
+        if (candidate) {
+            if ("v0.2.0".equals(receipt.opt("receipt_format"))) {
+                base = validCreateIdentifier(receipt.opt("base_revision_id"));
+                applied = validCreateIdentifier(receipt.opt("applied_onto_revision_id"));
+                if (base == null || applied == null || remote.equals(applied) || remote.equals(base)
+                        || !(base.equals(applied) ? "fast_forward" : "ancestor_append").equals(receipt.opt("merge_mode")))
+                    return rejected("receipt_mismatch");
+            } else if (!"legacy_0.1.0".equals(receipt.opt("receipt_format"))
+                    || !explicitNull(receipt, "merge_mode") || !explicitNull(receipt, "base_revision_id")
+                    || !explicitNull(receipt, "applied_onto_revision_id")) {
+                return rejected("receipt_mismatch");
+            }
+        } else if (receipt.has("receipt_format") || receipt.has("merge_mode") || receipt.has("base_revision_id")
+                || receipt.has("applied_onto_revision_id")) return rejected("receipt_mismatch");
+
         try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
             db.beginTransaction();
             try {
-                android.content.ContentValues values = new android.content.ContentValues();
-                values.put("delivery_state", "confirmed");
-                values.put("desktop_revision_id", (String) remote);
-                int matched = db.update("outbox", values,
-                        "dataset_id=? AND source_device_id=? AND operation_id=? AND entity_id=? "
-                        + "AND EXISTS (SELECT 1 FROM outbox_wire w WHERE w.outbox_seq=outbox.seq AND w.intent_sha256=?) "
-                        + "AND (desktop_revision_id IS NULL OR desktop_revision_id=?) "
-                        + "AND EXISTS (SELECT 1 FROM branch_head WHERE dataset_id=outbox.dataset_id AND travel_id=? AND branch_id=?)",
-                        new String[]{op.getString("dataset_id"), op.getString("source_device_id"), operationId,
-                            receipt.getString("entity_id"), receipt.getString("intent_sha256"), (String) remote,
-                            receipt.getString("travel_id"), receipt.getString("branch_id")});
-                if (matched != 1) return rejected("receipt_mismatch");
-                String localRevision = DatabaseUtils.stringForQuery(db, "SELECT result_revision_id FROM outbox "
-                        + "WHERE dataset_id=? AND source_device_id=? AND operation_id=?", new String[]{
-                                op.getString("dataset_id"), op.getString("source_device_id"), operationId});
-                db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE revision_id=?",
-                        new Object[]{remote, localRevision});
-                freezeReadyCommands(db, localRevision);
+                try (Cursor row = db.rawQuery("SELECT o.seq,o.result_revision_id,o.desktop_revision_id,o.delivery_state,"
+                        + "w.expected_revision_id,w.pinned_contract_version,w.possibly_sent,b.synced_desktop_revision_id,w.applied_onto_revision_id "
+                        + "FROM outbox o JOIN outbox_wire w ON w.outbox_seq=o.seq "
+                        + "JOIN branch_head b ON b.dataset_id=o.dataset_id WHERE o.dataset_id=? AND o.source_device_id=? "
+                        + "AND o.operation_id=? AND o.entity_id=? AND w.intent_sha256=? AND b.travel_id=? AND b.branch_id=?",
+                        new String[]{op.optString("dataset_id"), op.optString("source_device_id"), operationId,
+                            receipt.optString("entity_id"), receipt.optString("intent_sha256"),
+                            receipt.optString("travel_id"), receipt.optString("branch_id")})) {
+                    if (!row.moveToFirst() || (base != null && !base.equals(row.getString(4))))
+                        return rejected("receipt_mismatch");
+                    String pinned = row.isNull(5) ? CONTRACT_VERSION : row.getString(5);
+                    if (legacyRecovery ? !CANDIDATE_VERSION.equals(pinned) || row.getInt(6) != 1
+                            : !requestedVersion.equals(pinned)) return rejected("receipt_mismatch");
+                    if ("confirmed".equals(row.getString(3))) {
+                        if (!remote.equals(row.getString(2))
+                                || (applied != null && !row.isNull(8) && !applied.equals(row.getString(8))))
+                            return rejected("receipt_mismatch");
+                    } else {
+                        long seq = row.getLong(0);
+                        String localRevision = row.getString(1);
+                        // A strict 0.1.0 commit used its request base. A legacy projection obtained
+                        // while recovering a candidate send does not prove where it actually applied.
+                        if (!candidate && !legacyRecovery) applied = row.getString(4);
+                        boolean advance = applied != null && applied.equals(row.getString(7));
+                        db.execSQL("UPDATE outbox_wire SET applied_onto_revision_id=?,awaiting_desktop_revision=? WHERE outbox_seq=?",
+                                new Object[]{applied, advance ? 0 : 1, seq});
+                        db.execSQL("UPDATE outbox SET delivery_state='confirmed',desktop_revision_id=? WHERE seq=?",
+                                new Object[]{remote, seq});
+                        db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE revision_id=?",
+                                new Object[]{remote, localRevision});
+                        if (advance) db.execSQL("UPDATE branch_head SET synced_desktop_revision_id=? WHERE id=1", new Object[]{remote});
+                        freezeReadyCommands(db, localRevision);
+                    }
+                }
                 db.setTransactionSuccessful();
                 JSObject result = new JSObject();
                 result.put("accepted", true);
@@ -1070,6 +1150,49 @@ final class OfflineTripLedgerStore {
             } finally {
                 db.endTransaction();
             }
+        }
+    }
+
+    private static boolean explicitNull(JSONObject object, String field) {
+        return object.has(field) && object.isNull(field);
+    }
+
+    static boolean hasDeferredCreateRevisions(File dir) {
+        if (!new File(dir, "store.db").isFile()) return false;
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            return BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM outbox_wire WHERE awaiting_desktop_revision=1", null) != 0;
+        }
+    }
+
+    static boolean finishCreateRevisions(File dir, boolean desktopQueueEmpty) {
+        try (SQLiteDatabase db = BridgeLedgerStore.openStore(dir, false)) {
+            db.beginTransaction();
+            try {
+                if (BridgeLedgerStore.queryLong(db, "SELECT count(*) FROM outbox WHERE delivery_state!='confirmed'", null) != 0)
+                    return false;
+                List<Long> adopted = new ArrayList<>();
+                String synced = DatabaseUtils.stringForQuery(db, "SELECT synced_desktop_revision_id FROM branch_head WHERE id=1", null);
+                try (Cursor rows = db.rawQuery("SELECT w.outbox_seq,w.applied_onto_revision_id,o.desktop_revision_id "
+                        + "FROM outbox_wire w JOIN outbox o ON o.seq=w.outbox_seq "
+                        + "WHERE w.awaiting_desktop_revision=1 ORDER BY w.outbox_seq", null)) {
+                    while (rows.moveToNext()) {
+                        if (!desktopQueueEmpty && (synced == null || !synced.equals(rows.getString(1)))) break;
+                        synced = rows.getString(2);
+                        adopted.add(rows.getLong(0));
+                    }
+                }
+                for (long seq : adopted)
+                    db.execSQL("UPDATE outbox_wire SET awaiting_desktop_revision=0 WHERE outbox_seq=?", new Object[]{seq});
+                if (!adopted.isEmpty()) {
+                    db.execSQL("UPDATE branch_head SET synced_desktop_revision_id=? WHERE id=1", new Object[]{synced});
+                    // A new local save must build from the adopted branch head. Past create results
+                    // remain independently recorded in outbox.desktop_revision_id.
+                    db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE revision_id="
+                            + "(SELECT head_revision_id FROM branch_head WHERE id=1)", new Object[]{synced});
+                }
+                db.setTransactionSuccessful();
+                return !adopted.isEmpty();
+            } finally { db.endTransaction(); }
         }
     }
 
@@ -1335,10 +1458,12 @@ final class OfflineTripLedgerStore {
                 // Before the first local write, the observed desktop revision can seed the first wire command.
                 // Never rebase local history, an uncertain send, or a frozen envelope.
                 if (validCreateIdentifier(revision) != null) {
-                    db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE parent_revision_id IS NULL "
-                            + "AND NOT EXISTS(SELECT 1 FROM outbox) AND NOT EXISTS(SELECT 1 FROM expenses) "
-                            + "AND NOT EXISTS(SELECT 1 FROM received_patches) AND (SELECT count(*) FROM revisions)=1",
-                            new Object[]{revision});
+                    if (BridgeLedgerStore.queryLong(db, "SELECT (NOT EXISTS(SELECT 1 FROM outbox) "
+                            + "AND NOT EXISTS(SELECT 1 FROM expenses) AND NOT EXISTS(SELECT 1 FROM received_patches) "
+                            + "AND (SELECT count(*) FROM revisions)=1)", null) == 1) {
+                        db.execSQL("UPDATE revisions SET desktop_revision_id=? WHERE parent_revision_id IS NULL", new Object[]{revision});
+                        db.execSQL("UPDATE branch_head SET synced_desktop_revision_id=? WHERE id=1", new Object[]{revision});
+                    }
                 }
                 db.setTransactionSuccessful();
                 return true;

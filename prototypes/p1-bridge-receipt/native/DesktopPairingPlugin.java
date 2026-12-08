@@ -73,7 +73,12 @@ public class DesktopPairingPlugin extends Plugin {
     }
 
     private static JSONObject requestBytes(JSONObject peer, String route, byte[] body, boolean authenticated, String grantVersion) throws Exception {
-        JSONObject reply = new JSONObject(requestText(peer, route, body, authenticated, 32768, grantVersion));
+        return requestBytes(peer, route, body, authenticated, grantVersion, null);
+    }
+
+    private static JSONObject requestBytes(JSONObject peer, String route, byte[] body, boolean authenticated,
+            String grantVersion, String expenseVersion) throws Exception {
+        JSONObject reply = new JSONObject(requestText(peer, route, body, authenticated, 32768, grantVersion, expenseVersion));
         if (!reply.getBoolean("ok")) throw httpFailure(200, reply);
         return reply;
     }
@@ -85,6 +90,11 @@ public class DesktopPairingPlugin extends Plugin {
 
     private static String requestText(JSONObject peer, String route, byte[] body, boolean authenticated,
             int maxResponseBytes, String grantVersion) throws Exception {
+        return requestText(peer, route, body, authenticated, maxResponseBytes, grantVersion, null);
+    }
+
+    private static String requestText(JSONObject peer, String route, byte[] body, boolean authenticated,
+            int maxResponseBytes, String grantVersion, String expenseVersion) throws Exception {
         String pin = peer.getString("pin");
         X509TrustManager trust = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -121,6 +131,7 @@ public class DesktopPairingPlugin extends Plugin {
                     throw new Failure("grant_version_required");
                 if (!LEGACY_FIXTURE.equals(grantVersion)) conn.setRequestProperty("X-Exchange-Grant-Version", grantVersion);
             }
+            if (expenseVersion != null) conn.setRequestProperty("X-Exchange-Expense-Create-Version", expenseVersion);
             if (body != null) {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
@@ -492,6 +503,7 @@ public class DesktopPairingPlugin extends Plugin {
             JSONObject permissions = scope.getJSONObject("permissions");
             scopeReport.put("permissions", permissions);
             scopeReport.put("state", "checked");
+            scopeReport.put("expenseCreateV020", scope.optBoolean("expense_create_v020"));
             String version = scope.getString("grant_version");
             scopeReport.put("grantVersion", version);
             if (permission == null || permissions.getBoolean(permission)) return version;
@@ -534,13 +546,31 @@ public class DesktopPairingPlugin extends Plugin {
     private JSObject exchangeExpense(JSONObject peer, File dir, String op, boolean lookup, boolean firstSendOnly) throws Exception {
         String permission = lookup ? "can_lookup_receipt" : "can_write";
         String version = requireScope(peer, permission);
+        boolean manager = peer.optBoolean("manager");
+        boolean supportsCandidate = manager && scopeReport.optBoolean("expenseCreateV020");
+        String pinned = OfflineTripLedgerStore.pinDeliveryVersion(dir, op, supportsCandidate);
+        if (pinned == null) throw new Failure("wire_not_ready");
+        if (!lookup && OfflineTripLedgerStore.CANDIDATE_VERSION.equals(pinned) && !supportsCandidate)
+            throw new Failure("HTTP_400_unsupported_contract_version");
         byte[] payload = firstSendOnly ? OfflineTripLedgerStore.firstDeliveryBytes(dir, op)
                 : OfflineTripLedgerStore.deliveryBytes(dir, op, lookup);
         if (firstSendOnly && payload == null) throw new ScopeFailure("scope_lookup_required");
         if (payload == null) throw new Failure("wire_not_ready");
         JSONObject reply;
+        boolean legacyRecovery = false;
+        String route = lookup ? "/exchange/receipt-lookup" : "/exchange/expense-create";
         try {
-            reply = requestBytes(peer, lookup ? "/exchange/receipt-lookup" : "/exchange/expense-create", payload, true, version);
+            try {
+                reply = requestBytes(peer, route, payload, true, version, manager ? pinned : null);
+            } catch (Failure failure) {
+                if (!lookup || supportsCandidate || !OfflineTripLedgerStore.CANDIDATE_VERSION.equals(pinned)
+                        || !failure.code.equals("HTTP_400_unsupported_contract_version")
+                        || !OfflineTripLedgerStore.possiblySent(dir, op)) throw failure;
+                verifyForAdoption(peer, permission, version);
+                if (scopeReport.optBoolean("expenseCreateV020")) throw failure;
+                reply = requestBytes(peer, route, payload, true, version, OfflineTripLedgerStore.CONTRACT_VERSION);
+                legacyRecovery = true;
+            }
         } catch (javax.net.ssl.SSLException e) {
             throw e;
         } catch (IOException e) {
@@ -550,10 +580,14 @@ public class DesktopPairingPlugin extends Plugin {
             throw new Failure("storage_busy");
         if (lookup && "not_found_at_settled_read".equals(reply.optString("state"))
                 && reply.has("receipt") && reply.isNull("receipt")) {
+            if (legacyRecovery) throw new Failure("HTTP_400_unsupported_contract_version");
+            if (OfflineTripLedgerStore.CANDIDATE_VERSION.equals(pinned)
+                    && !pinned.equals(reply.opt("contract_version"))) throw new Failure("receipt_mismatch");
             throw new Failure("receipt_not_found");
         }
         verifyForAdoption(peer, permission, version);
-        if (!OfflineTripLedgerStore.confirmDelivery(dir, op, reply).getBoolean("accepted"))
+        if (!OfflineTripLedgerStore.confirmDelivery(dir, op, reply,
+                legacyRecovery ? OfflineTripLedgerStore.CONTRACT_VERSION : pinned, legacyRecovery).getBoolean("accepted"))
             throw new Failure("receipt_mismatch");
         JSObject result = new JSObject();
         result.put("revision", reply.getJSONObject("receipt").getString("result_revision_id"));
@@ -594,11 +628,15 @@ public class DesktopPairingPlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("available", items.length() > 0);
         lastPatchQuery = null;
+        File dir = OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir());
+        if (OfflineTripLedgerStore.hasDeferredCreateRevisions(dir)) {
+            verifyForAdoption(peer, "can_write", version);
+            result.put("advanced", OfflineTripLedgerStore.finishCreateRevisions(dir, items.length() == 0));
+        }
         if (items.length() == 0) return result;
         // Process the oldest command first; the desktop retains it until explicit confirmation.
         JSONObject item = items.getJSONObject(0);
         String raw = item.getString("raw_command_json");
-        File dir = OfflineTripLedgerStore.ledgerDir(getContext().getFilesDir());
         verifyForAdoption(peer, "can_write", version);
         JSObject applied = OfflineTripLedgerStore.receiveDesktopCommand(dir, raw, item);
         if (!applied.getBoolean("ok")) throw new Failure(applied.getString("error"));
@@ -627,6 +665,10 @@ public class DesktopPairingPlugin extends Plugin {
         if (!reply.getBoolean("confirmed") || !receipt.getString("result_revision_id")
                 .equals(reply.getJSONObject("record").getString("confirmed_mobile_revision_id")))
             throw new Failure("receipt_mismatch");
+        if (OfflineTripLedgerStore.hasDeferredCreateRevisions(dir)) {
+            verifyForAdoption(peer, "can_write", version);
+            OfflineTripLedgerStore.finishCreateRevisions(dir, false);
+        }
         JSObject result = new JSObject();
         result.put("alreadyConfirmed", reply.getBoolean("already_confirmed"));
         return result;
@@ -719,9 +761,10 @@ public class DesktopPairingPlugin extends Plugin {
                     deliverPending(peer, dir, op);
                     changed = true;
                 }
-                if (inForeground && pullPatch(peer).getBoolean("available")) {
-                    changed = true;
-                    if (inForeground) confirmPatch(peer);
+                if (inForeground && OfflineTripLedgerStore.firstPendingOperation(dir) == null) {
+                    JSObject pulled = pullPatch(peer);
+                    changed |= pulled.optBoolean("advanced") || pulled.getBoolean("available");
+                    if (pulled.optBoolean("available") && inForeground) confirmPatch(peer);
                 }
                 if (inForeground && !peer.optBoolean("exchangeGranted")) save(peer.put("exchangeGranted", true));
                 return syncResult(changed ? "synced" : "idle", null, changed);
@@ -733,6 +776,7 @@ public class DesktopPairingPlugin extends Plugin {
                 if ("HTTP_403_exchange_not_authorized".equals(code) && !peer.optBoolean("exchangeGranted"))
                     return syncResult("unpaired", code, changed);
                 if ("delivery_unconfirmed".equals(code) || "storage_busy".equals(code)
+                        || "HTTP_400_unsupported_contract_version".equals(code)
                         || "HTTP_400_storage_busy".equals(code) || code.startsWith("HTTP_5"))
                     return syncResult("retry", code, changed);
                 // Persist the halt with this credential before notifying the page. Re-pairing creates a fresh grant.

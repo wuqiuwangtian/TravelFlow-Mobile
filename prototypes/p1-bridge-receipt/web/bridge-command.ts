@@ -80,7 +80,8 @@ export interface ReceiptLookupIntent {
 }
 
 function assertSafeIdentifier(value: string, label: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 128) {
+  if (typeof value !== "string" || value.length === 0 || Array.from(value).length > 256
+      || new TextEncoder().encode(value).length > 1024 || /[\u0000-\u001f\u007f-\u009f\ufeff]|[\ud800-\udfff]/u.test(value)) {
     throw new Error(`Invalid ${label}`);
   }
   return value;
